@@ -1,0 +1,33 @@
+{
+  "manifest": {
+    "publishingInformation": {
+      "locales": {
+        "en-US": {
+          "name": "Desktop Pilot",
+          "summary": "A private, allowlisted PC voice controller.",
+          "description": "Sends approved voice commands to a personal computer.",
+          "examplePhrases": [
+            "Alexa, ask desktop pilot to lock the computer",
+            "Alexa, ask desktop pilot to open Chrome",
+            "Alexa, ask desktop pilot to ask Codex to summarize the current repository"
+          ],
+          "keywords": ["computer", "productivity", "developer"]
+        }
+      },
+      "isAvailableWorldwide": false,
+      "testingInstructions": "Private personal skill. Test only with the owner's connected PC.",
+      "category": "PRODUCTIVITY",
+      "distributionCountries": ["IN", "US"]
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "https://voice-codex-relay.namanshrimal12.workers.dev/alexa",
+          "sslCertificateType": "Wildcard"
+        },
+        "interfaces": []
+      }
+    },
+    "manifestVersion": "1.0"
+  }
+}

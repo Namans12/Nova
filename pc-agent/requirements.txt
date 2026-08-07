@@ -1,0 +1,4 @@
+edge-tts>=6.1,<7
+pychromecast>=14,<15
+python-dotenv>=1.0,<2
+websockets>=14,<16

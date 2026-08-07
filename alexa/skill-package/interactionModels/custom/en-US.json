@@ -1,0 +1,38 @@
+{
+  "interactionModel": {
+    "languageModel": {
+          "invocationName": "nova assistant",
+      "intents": [
+        {
+          "name": "RunCommandIntent",
+          "slots": [
+            { "name": "command", "type": "AMAZON.SearchQuery" }
+          ],
+          "samples": [
+            "to {command}",
+            "run {command}",
+            "do {command}",
+            "open {command}",
+            "launch {command}",
+            "please open {command}"
+          ]
+        },
+        {
+          "name": "CodexIntent",
+          "slots": [
+            { "name": "command", "type": "AMAZON.SearchQuery" }
+          ],
+          "samples": [
+            "ask Codex to {command}",
+            "tell Codex to {command}"
+          ]
+        },
+        { "name": "AMAZON.CancelIntent", "samples": [] },
+        { "name": "AMAZON.HelpIntent", "samples": [] },
+        { "name": "AMAZON.StopIntent", "samples": [] },
+        { "name": "AMAZON.FallbackIntent", "samples": [] }
+      ],
+      "types": []
+    }
+  }
+}
