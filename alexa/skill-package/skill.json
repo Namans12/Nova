@@ -3,13 +3,13 @@
     "publishingInformation": {
       "locales": {
         "en-US": {
-          "name": "Desktop Pilot",
-          "summary": "A private, allowlisted PC voice controller.",
-          "description": "Sends approved voice commands to a personal computer.",
+          "name": "NOVA",
+          "summary": "A private, allowlisted voice assistant for your PC.",
+          "description": "NOVA (Neural Operations Voice Assistant) sends approved voice commands to your personal computer.",
           "examplePhrases": [
-            "Alexa, ask desktop pilot to lock the computer",
-            "Alexa, ask desktop pilot to open Chrome",
-            "Alexa, ask desktop pilot to ask Codex to summarize the current repository"
+            "Alexa, open NOVA assistant",
+            "Alexa, ask NOVA assistant to open Chrome",
+            "Alexa, ask NOVA assistant to ask Codex to summarize the current repository"
           ],
           "keywords": ["computer", "productivity", "developer"]
         }
@@ -17,8 +17,13 @@
       "isAvailableWorldwide": false,
       "testingInstructions": "Private personal skill. Test only with the owner's connected PC.",
       "category": "PRODUCTIVITY",
-      "distributionCountries": ["IN", "US"]
+    "distributionCountries": ["IN", "US"]
     },
+    "permissions": [
+      {
+        "name": "alexa:devices:all:address:country_and_postal_code:read"
+      }
+    ],
     "apis": {
       "custom": {
         "endpoint": {

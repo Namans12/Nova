@@ -1,0 +1,14 @@
+{
+  "settings": {
+    "toolPrefix": "mcp",
+    "requestTimeoutMs": 30000,
+    "maxRetries": 5
+  },
+  "mcpServers": {
+    "nova-gate": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8790/mcp",
+      "lifecycle": "eager"
+    }
+  }
+}

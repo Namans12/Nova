@@ -1,0 +1,3 @@
+[submodule "pc-agent/cogmem-llm"]
+	path = pc-agent/cogmem-llm
+	url = https://github.com/Namans12/cogmem-llm.git

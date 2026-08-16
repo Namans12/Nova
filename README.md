@@ -22,12 +22,18 @@ Echo -> Alexa skill (HTTPS, invocation: NOVA) -> Cloudflare Worker / Durable Obj
 * `Alexa, ask NOVA to open Chrome`
 * `Alexa, ask NOVA to open VS Code`
 * `Alexa, ask NOVA to ask Codex to summarize the current repository`
+* `Alexa, ask NOVA <anything else>` — no "ask Codex" prefix required. Any
+  utterance that doesn't match a fast-path action above falls through to the
+  same read-only agent. The wake phrase for reaching Codex is no longer
+  "codex" specifically; the agent it reaches, and what it's allowed to do,
+  is unchanged.
 
-The first commands are local allowlisted actions. Codex requests are **read
-only**: Pi is invoked with only `read`, `grep`, `find`, and `ls`. This prevents
-a voice recording, TV, or guest from turning into arbitrary shell access. Add
+The first commands are local allowlisted actions. Codex requests — whether
+explicitly prefixed or the general fallback — are **read only**: Pi is
+invoked with only `read`, `grep`, `find`, and `ls`. This prevents a voice
+recording, TV, or guest from turning into arbitrary shell access. Add
 write/edit capability only after you have built a separate local confirmation
-flow.
+flow (see `spec.md` for the planned design — tasks #7 and #11).
 
 ## Prerequisites
 
@@ -69,12 +75,18 @@ the backend available to new namespaces on the Workers Free plan.
 cd worker
 npm install
 npx wrangler secret put PC_TOKEN
+npx wrangler secret put APPROVAL_TOKEN
 npm run deploy
 ```
 
-`PC_TOKEN` authenticates the outbound PC agent WebSocket. The legacy Lambda
-adapter also uses `ALEXA_INGRESS_TOKEN`, but the direct HTTPS Alexa endpoint
-does not. Copy the deployed Worker URL for the Alexa endpoint.
+`PC_TOKEN` authenticates the outbound PC agent WebSocket. The Worker's
+separate `/command` HTTP endpoint uses `ALEXA_INGRESS_TOKEN`; the direct
+HTTPS Alexa endpoint below does not use it. `APPROVAL_TOKEN` authenticates
+the `/approve` endpoint hit by the ntfy push notification's Approve/Deny
+buttons (task #7, see `SECURITY.md`) — use a different random value than
+the other two secrets, since this one is embedded in a push notification
+body rather than kept purely server-side. Copy the deployed Worker URL for
+the Alexa endpoint.
 
 ## 3. Configure the Alexa HTTPS endpoint
 
@@ -121,6 +133,263 @@ Copy-Item .env.example .env
 python -m voice_pc_agent
 ```
 
+### Confirmation gate (task #7)
+
+Tier-0 actions (lock, open app, the read-only Codex fallback, and every
+Tier-0 gate tool below) work with no further setup — they're already routed
+through the policy engine and logged to `AUDIT_DB_PATH` (default
+`audit-log.sqlite3`). Tier-1 actions (writes, builds, running processes —
+see the gate section below for the first real ones) need the approval
+transport configured or they're denied outright:
+
+1. Pick a random, hard-to-guess `NTFY_TOPIC` in `.env` — anyone who knows it
+   can *see* your approval prompts (though not decide them, thanks to
+   `APPROVAL_TOKEN`). The free hosted `NTFY_BASE_URL=https://ntfy.sh`
+   default needs no setup; point it at a self-hosted `ntfy.exe` instead if
+   you'd rather approval prompt text never leaves your own network.
+2. Install the [ntfy Android/iOS app](https://ntfy.sh) (or subscribe to the
+   topic in a browser at `https://ntfy.sh/<your-topic>`) and subscribe to
+   the same topic, so the Approve/Deny push actually reaches you.
+3. Set `APPROVAL_TOKEN` in `.env` to the same value as the Worker secret of
+   the same name from step 2 above.
+
+See `SECURITY.md` for the tier definitions and `spec.md` section 6/7 for the
+full design.
+
+### The gate: device control, memory, web search, proactive speech (tasks #5, #6, #10, #11, #15)
+
+NOVA's gate is a local MCP server that re-exposes SIX upstream servers —
+Desktop Commander (files/processes/search), Windows-MCP (screen, keyboard,
+mouse, clipboard, PowerShell, registry), cogmem (durable memory), SearXNG +
+DuckDuckGo (web search), and an Echo wrapper (proactive speech) — with every
+call passing through the same policy engine above before it reaches the real
+tool. Pi connects to the gate as an MCP client rather than using its own raw
+`bash`/`write`/`edit` (which would bypass the gate entirely).
+
+**Setup, one time, per upstream:**
+
+```powershell
+# Desktop Commander + Windows-MCP (tasks #11/#15)
+npm install -g @wonderwhy-er/desktop-commander
+py -3.14 -m venv pc-agent\windows-mcp-venv
+pc-agent\windows-mcp-venv\Scripts\pip install windows-mcp
+
+# cogmem memory (task #5) -- vendored as a git submodule
+git submodule update --init pc-agent/cogmem-llm
+pc-agent\.venv\Scripts\pip install -r pc-agent\requirements.txt   # pulls in numpy
+
+# Web search (task #6) -- SearXNG (Docker) + DuckDuckGo (zero-infra fallback)
+npm install -g mcp-searxng
+cd searxng
+copy core-config\settings.yml.example core-config\settings.yml
+# then edit settings.yml's secret_key to a real random value, e.g.:
+python -c "import secrets; print(secrets.token_hex(32))"
+docker compose up -d
+cd ..
+
+# Proactive Echo speech (task #10) -- one-time, interactive, run yourself
+cd pc-agent
+.venv\Scripts\python.exe register_echo.py
+cd ..
+
+# Point Pi at the gate
+cd C:\Users\naman\Desktop\alexa-echo-bots
+pi install npm:pi-mcp-extension -l
+```
+
+Windows-MCP requires Python ≥3.14, kept in its own dedicated venv
+(`pc-agent/windows-mcp-venv`) separate from this project's main `.venv` —
+`gate/server.py` invokes it by that venv's absolute `windows-mcp.exe` path,
+so it doesn't need to be on `PATH`. cogmem and the Echo wrapper both run
+in-repo under this project's own main `.venv` instead (no extra interpreter
+needed — cogmem's only real dependency is `numpy`). `register_echo.py`
+prompts for your own Amazon email/password/OTP directly in your own
+terminal — it is never sent anywhere by this codebase, and is never touched
+again after that one interactive run; only the resulting session tokens
+(`pc-agent/echo-login-data.json`, gitignored) are reused afterward. Set
+`ECHO_DEVICE_NAME` if you have more than one Echo — leaving it blank targets
+whichever device your account's API happens to list first, which may be a
+multi-room group rather than a single physical speaker. SearXNG needs Docker
+Desktop running; if it isn't, web search still works through the DuckDuckGo
+fallback with zero infrastructure.
+
+`aioamazondevices`' Speak/Announce calls don't actually send anything
+themselves — they enqueue onto an internal batch buffer that a detached
+background task flushes ~0.3s later, with no way to await it directly.
+`echo_server.py`'s `speak()`/`announce()` sleep past that delay before
+returning specifically so the real HTTP request completes before the calling
+process can tear down the connection (found live: the first real test
+returned `{"spoken": True}` with zero errors and made no sound at all).
+
+### Codex completion announcements
+
+Codex supports a user-level `notify` command for completed turns. This repo
+includes `pc-agent/codex_notify.py`, which announces the short message
+`Codex has finished your task.` on the configured Echo without sending the
+prompt or response text to Amazon. Add the following to the user-level
+`C:\Users\naman\.codex\config.toml` (replace the existing `notify` line):
+
+```
+notify = ["C:\\Users\\naman\\Desktop\\alexa-echo-bots\\pc-agent\\.venv\\Scripts\\python.exe", "C:\\Users\\naman\\Desktop\\alexa-echo-bots\\pc-agent\\codex_notify.py", "turn-ended"]
+```
+
+Restart Codex after changing this setting. The script is best-effort: Echo
+authentication or network failures are logged but never make a Codex turn
+fail. It also forwards the event to the native Codex notifier that was
+already configured on this machine, when that runtime is still installed.
+
+### Claude Code completion announcements
+
+Claude Code supports user-level lifecycle hooks. The configured `Stop` hook
+uses `pc-agent/claude_notify.py` to announce the fixed message `Claude has
+finished your task.` on the configured Echo. It consumes the hook payload but
+never sends Claude's prompt, response, or repository contents to Amazon. The
+hook is stored in `C:\Users\naman\.claude\settings.json` and applies to Claude
+Code on this Windows account, including the VS Code integration. It does not
+configure the separate Claude desktop chat application's own notification UI.
+The hook is best-effort and times out quickly so Echo connectivity cannot block
+Claude Code.
+
+The `-l` scopes the extension to this project only (`.pi/settings.json`),
+not to every `pi` invocation on the machine. `.pi/mcp.json` (already in this
+repo) points the extension at the gate on `127.0.0.1:8790`. Then in `.env`:
+
+```
+ENABLE_GATE=true
+```
+
+With `ENABLE_GATE=true`, `python -m voice_pc_agent` starts the gate
+automatically alongside the relay loop, and the Codex fallback's `--tools`
+allowlist widens to include every gate tool (still never Pi's own raw
+`bash`/`write`/`edit` — see `dispatcher.py`'s `_ask_pi()` for exactly which
+flags this changes). Every tool across all eight upstreams is pre-classified
+into tiers in `policy.py` — reads, screenshots, clipboard, notifications,
+memory reads/writes, web searches, Echo speech, locking/launching an app by
+name, checking the time, and trigger management all auto-run; UI input
+(clicks, keystrokes, app launches via the generic tools), DC writes/process
+launches, and memory decay need approval; and DC's `force_terminate`/`kill_process`/
+`set_config_value`, Windows-MCP's `FileSystem`/`PowerShell`/`Process`/
+`Registry`, and cogmem's full memory wipe are never approved over voice
+(`set_config_value` is also hard-denied in code regardless of the tier
+table, since it can rewrite Desktop Commander's own safety lists at
+runtime). See `SECURITY.md` for the complete, per-tool breakdown.
+
+Verified live, 2026-08-08: mounting two or more upstream servers in the same
+gate makes FastMCP's proxy prefix every tool name by server
+(`desktop-commander_write_file`, `windows-mcp_App`) — a single upstream
+re-exposes bare names instead, and this keeps holding as more upstreams are
+added (confirmed again at three, five, six, and eight mounted at once). `policy.py`'s
+tier table and `gate/middleware.py`'s hard-deny list use these
+server-prefixed names, since that's what the gate's own middleware actually
+sees. Pi applies a second, independent sanitization on top of that (hyphens
+to underscores, 64-char truncation with a hash suffix on the one tool name
+long enough to hit it) — `dispatcher.py`'s `_pi_visible_tool_name()`
+reimplements that exactly, so the `--tools` allowlist Pi is given always
+matches what Pi will actually call.
+
+**Persistent memory (task #5)** also has a second half beyond cogmem: the
+Cloudflare Worker's Durable Object SQLite storage (provisioned since the
+first deploy, unused until now) keeps a rolling window of recent
+utterance/response turns and attaches them to every command envelope it
+relays to the PC agent, and the PC agent reports each result back over the
+same WebSocket so the next command's history includes it. This gives Codex
+short-term conversational continuity across a PC agent that is otherwise
+stateless across restarts/reconnects — separate from, and complementary to,
+cogmem's durable cross-session knowledge.
+
+### Weather location
+
+The Alexa skill requests only the device's country/region and postal code —
+not the full address and not precise GPS. For physical Echo weather requests,
+enable **Build → Tools → Permissions → Device Address → Country/Region &
+Postal Code Only** in the Alexa Developer Console, grant the permission in
+the Alexa app, then rebuild the skill. The Worker fetches that postal context
+only for weather-like requests, passes it to Codex for the current answer, and
+does not write it into the Durable Object conversation history. If permission
+is unavailable, weather still falls back to Codex asking for a city or using
+the information already present in the request.
+
+### Voice ID gating (task #16)
+
+By default, any voice that Alexa understands can issue commands. `worker/src/voice-id.ts`
+adds an optional owner-only gate: set `OWNER_PERSON_ID` as a Worker secret and
+only that Alexa `personId` can reach `RunCommandIntent`/`CodexIntent` — everyone
+else gets "This assistant only responds to its owner." Off by default; unset,
+nothing changes.
+
+This requires Alexa's own household "Recognize My Voice" feature first
+(Alexa app → More → Settings → Recognize My Voice → follow the voice-training
+steps for your profile) — without it, `personId` is never present on any
+request, and turning `OWNER_PERSON_ID` on before that would deny every command
+from everyone, including you. Once that's set up:
+
+```powershell
+cd worker
+npx wrangler tail
+```
+
+Speak a command once, read your own `personId` off the logged line (`Alexa
+request verified`), then:
+
+```powershell
+npx wrangler secret put OWNER_PERSON_ID
+```
+
+### Local wake-word pipeline (task #17)
+
+Alexa's platform has no open channel — every command is a fresh ~8s round
+trip through the cloud (see spec.md section 3). This is a second, independent
+voice channel that runs entirely on this PC: its own microphone, its own
+wake-word detection, its own local speech-to-text, feeding straight into the
+same `Dispatcher` every Alexa command already goes through (same tiers, same
+audit log, same everything — see `voice_pc_agent/wakeword.py`'s own module
+docstring for why that's deliberate).
+
+Setup:
+
+```powershell
+pip install -r requirements.txt
+```
+
+In `.env`:
+
+```
+ENABLE_LOCAL_WAKE_WORD=true
+```
+
+That's enough to test it immediately — with no custom model trained yet,
+it falls back to one of openWakeWord's bundled pretrained wake words
+(`hey_jarvis` by default; see `WAKEWORD_FALLBACK_NAME` in `.env.example` for
+the other options). Say "hey jarvis" near this PC's default microphone,
+then your command.
+
+**Training the real "Nova" wake word** can't happen on this Windows machine
+directly — the official automated training notebook depends on
+`piper-phonemize`, which has no Windows wheels at all (confirmed by trying
+to install it; the notebook's own docs say the same). Use Google Colab
+instead:
+
+1. Open [`dscripka/openWakeWord`'s `notebooks/automatic_model_training.ipynb`](https://github.com/dscripka/openWakeWord/blob/main/notebooks/automatic_model_training.ipynb)
+   in Colab (File → Upload notebook, or open directly from GitHub).
+   If it fails to run due to a `torchaudio`/Python-version error (the
+   official notebook is bit-rotted as of 2026), try the community fork
+   [`alfiedennen/openwakeword-colab-2026`](https://github.com/alfiedennen/openwakeword-colab-2026)
+   instead — unofficial, but built specifically to fix that breakage.
+2. Set the target word to "Nova" and run all cells. Free-tier Colab (T4
+   GPU) takes roughly 2.5 hours; training itself is lightweight (a small
+   classifier head on a frozen feature extractor) — the real bottleneck is
+   generating thousands of synthetic TTS samples, not the GPU step, so a
+   faster GPU tier won't meaningfully speed this up.
+3. Download the resulting `nova.onnx` and place it at
+   `pc-agent\wakeword-models\nova.onnx` (create the folder if it doesn't
+   exist — gitignored, it's a personal training artifact, not something to
+   commit). No config or code change needed; the pipeline picks it up
+   automatically and stops falling back to `hey_jarvis`.
+
+Runs CPU-only by default (`WHISPER_MODEL=base.en`, sub-second transcription
+latency, verified live on this machine) — no GPU required for actual
+day-to-day use, only for the one-time Colab training step above.
+
 To keep NOVA running after every Windows logon, install the per-user scheduled
 task (no administrator account is required):
 
@@ -137,12 +406,10 @@ forwarding. Ensure the PC firewall permits the selected `MEDIA_PORT` from the
 local network, and set `LAN_IP` to its stable LAN address rather than an
 auto-detected VPN address.
 
-NOVA is intentionally not an unrestricted shell. The current release supports
-allowlisted app launches, workstation lock, and read-only Codex repository
-questions. Windows-MCP is installed separately on this PC, but it is not yet
-connected to the voice path because its screen, keyboard, mouse, and PowerShell
-tools have full system access. We will put those tools behind explicit
-confirmation and an audit log before enabling them.
+NOVA is intentionally not an unrestricted shell. Every action — allowlisted
+app launches, workstation lock, the Codex fallback, and (with `ENABLE_GATE=true`)
+Desktop Commander's and Windows-MCP's tools — passes through the same tiered
+policy engine and audit log described above.
 
 Web-search requests also need a provider. The Codex subscription login used by
 Pi is working for repository questions, but it is not an OpenAI API key. A web
@@ -151,13 +418,12 @@ an API key and usage billing) or a separately configured search provider.
 
 ## Security model
 
-* Alexa signs requests to the Lambda; the Lambda authenticates separately to
-  the Worker.
+* Alexa signs requests directly to the Worker, which verifies the signature,
+  timestamp, certificate, and skill ID itself before relaying to the PC.
 * The PC authenticates its WebSocket with a different bearer token.
 * No raw shell command is accepted from speech.
 * All Codex requests are restricted to a configured workspace and read-only
   Pi tools. Logs contain command categories, not tokens.
-* Never commit `.env`, `auth.json`, Lambda environment exports, or worker
-  secrets.
+* Never commit `.env`, `auth.json`, or worker secrets.
 
 See [SECURITY.md](SECURITY.md) before expanding the allowlist.

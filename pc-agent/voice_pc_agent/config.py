@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from dotenv import load_dotenv
 
@@ -17,13 +17,42 @@ class Settings:
     media_port: int
     workspace: Path
     enable_pi_agent: bool
+    worker_approve_url: str
+    ntfy_base_url: str
+    ntfy_topic: str
+    approval_token: str
+    approval_timeout_sec: float
+    audit_db_path: Path
+    gate_host: str
+    gate_port: int
+    enable_gate: bool
+    searxng_url: str
+    enable_local_wake_word: bool
+    wakeword_model_path: str
+    wakeword_fallback_name: str
+    wakeword_threshold: float
+    whisper_model: str
+    whisper_device: str
+    whisper_compute_type: str
+    pi_provider: str
+    pi_model: str
+    enable_local_model: bool
+    local_model_provider: str
+    local_model: str
+    enable_triggers: bool
+    triggers_db_path: Path
+    trigger_poll_interval_sec: float
+    enable_cast_speaker: bool
+    enable_codex_echo_tools: bool
+    echo_device_name: str
 
     @classmethod
     def from_environment(cls) -> "Settings":
         load_dotenv()
         worker_ws_url = os.environ.get("WORKER_WS_URL", "")
         pc_token = os.environ.get("PC_TOKEN", "")
-        if urlparse(worker_ws_url).scheme != "wss":
+        parsed_ws_url = urlparse(worker_ws_url)
+        if parsed_ws_url.scheme != "wss":
             raise ValueError("WORKER_WS_URL must be a wss:// URL")
         if len(pc_token) < 24:
             raise ValueError("PC_TOKEN is missing or too short")
@@ -36,6 +65,23 @@ class Settings:
         if not 1024 <= media_port <= 65535:
             raise ValueError("MEDIA_PORT must be between 1024 and 65535")
 
+        # The Worker's /approve endpoint lives on the same host as
+        # WORKER_WS_URL, just over HTTPS instead of WSS. Derive it instead of
+        # taking a second URL, so the two can never point at different
+        # deployments by accident.
+        worker_approve_url = urlunparse(parsed_ws_url._replace(scheme="https", path="/approve"))
+
+        ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
+        approval_token = os.environ.get("APPROVAL_TOKEN", "").strip()
+        # Approvals are off by default (ntfy_topic empty). Tier-1 actions
+        # then fail closed with "approvals aren't set up yet" rather than
+        # silently allowing or hanging -- see policy.py / dispatcher.py.
+        # If a topic IS configured, a token to authenticate the Worker's
+        # /approve endpoint must be too, or anyone who finds the topic name
+        # could approve NOVA's actions.
+        if ntfy_topic and len(approval_token) < 16:
+            raise ValueError("APPROVAL_TOKEN is required (and must be a real secret) when NTFY_TOPIC is set")
+
         return cls(
             worker_ws_url=worker_ws_url,
             pc_token=pc_token,
@@ -44,4 +90,77 @@ class Settings:
             media_port=media_port,
             workspace=workspace,
             enable_pi_agent=os.environ.get("ENABLE_PI_AGENT", "false").lower() == "true",
+            worker_approve_url=worker_approve_url,
+            ntfy_base_url=os.environ.get("NTFY_BASE_URL", "https://ntfy.sh").rstrip("/"),
+            ntfy_topic=ntfy_topic,
+            approval_token=approval_token,
+            approval_timeout_sec=float(os.environ.get("APPROVAL_TIMEOUT_SEC", "120")),
+            audit_db_path=Path(os.environ.get("AUDIT_DB_PATH", "audit-log.sqlite3")),
+            gate_host=os.environ.get("GATE_HOST", "127.0.0.1"),
+            gate_port=int(os.environ.get("GATE_PORT", "8790")),
+            # Off by default, same convention as ENABLE_PI_AGENT: the gate
+            # spawns Desktop Commander (and, later, Windows-MCP) as real
+            # subprocesses with real device access the moment it starts, so
+            # it should not come up silently just because someone ran
+            # `python -m voice_pc_agent` without reading what changed.
+            enable_gate=os.environ.get("ENABLE_GATE", "false").lower() == "true",
+            # Task #6: NOVA's own self-hosted SearXNG container (searxng/
+            # docker-compose.yml), not a third-party API. Defaults to the
+            # port that setup actually verified free and used (8080) so a
+            # fresh checkout works without configuring anything, but stays
+            # overridable in case that port is taken on a given machine.
+            searxng_url=os.environ.get("SEARXNG_URL", "http://127.0.0.1:8080").rstrip("/"),
+            # Task #17: off by default, same convention as every other
+            # capability -- this opens a real microphone the moment it
+            # starts. wakeword_model_path defaults to where the real
+            # trained "Nova" model goes once Colab training finishes;
+            # until that file exists, wakeword.resolve_wakeword_model()
+            # falls back to wakeword_fallback_name (a bundled pretrained
+            # model) so the pipeline is testable immediately.
+            enable_local_wake_word=os.environ.get("ENABLE_LOCAL_WAKE_WORD", "false").lower() == "true",
+            wakeword_model_path=os.environ.get(
+                "WAKEWORD_MODEL_PATH", str(Path("wakeword-models") / "nova.onnx"),
+            ),
+            wakeword_fallback_name=os.environ.get("WAKEWORD_FALLBACK_NAME", "hey_jarvis"),
+            wakeword_threshold=float(os.environ.get("WAKEWORD_THRESHOLD", "0.5")),
+            whisper_model=os.environ.get("WHISPER_MODEL", "base.en"),
+            whisper_device=os.environ.get("WHISPER_DEVICE", "cpu"),
+            whisper_compute_type=os.environ.get("WHISPER_COMPUTE_TYPE", "int8"),
+            # Which model Pi actually calls for the codex_read_only fallback.
+            # PI_MODEL empty (the default) means "let PI_PROVIDER pick its
+            # own default model" -- no --model flag passed at all, exactly
+            # the pre-existing behavior before this was configurable.
+            pi_provider=os.environ.get("PI_PROVIDER", "openai-codex"),
+            pi_model=os.environ.get("PI_MODEL", ""),
+            # Local Qwen is an opt-in, non-coding assistant provider. Explicit
+            # "ask Codex" requests remain on pi_provider/pi_model.
+            enable_local_model=os.environ.get("ENABLE_LOCAL_MODEL", "false").lower() == "true",
+            local_model_provider=os.environ.get("LOCAL_MODEL_PROVIDER", "ollama"),
+            local_model=os.environ.get("LOCAL_MODEL", "qwen3:4b-instruct"),
+            # Phase 3: off by default, same convention as every other
+            # capability. Enabling this starts a background poll loop AND
+            # accepts webhook_trigger relay messages (see __main__.py) --
+            # both are inert until at least one trigger is actually created
+            # (via the nova-triggers gate tools), same as the gate itself
+            # being on with no upstream tools called yet.
+            enable_triggers=os.environ.get("ENABLE_TRIGGERS", "false").lower() == "true",
+            triggers_db_path=Path(os.environ.get("TRIGGERS_DB_PATH", "triggers.sqlite3")),
+            trigger_poll_interval_sec=float(os.environ.get("TRIGGER_POLL_INTERVAL_SEC", "30")),
+            # Answers now follow the channel they arrived on -- the laptop
+            # speaks for mic/trigger requests, the Echo speaks for Alexa
+            # ones (local_voice.py). The Chromecast path still works and is
+            # still tested, it's just off by default now: it was the source
+            # of mDNS discovery lag, an app quit/relaunch, a
+            # PAUSED-not-PLAYING quirk and a retry wrapper on every answer.
+            enable_cast_speaker=os.environ.get("ENABLE_CAST_SPEAKER", "false").lower() == "true",
+            # Codex could call echo_speak/echo_announce itself, so it
+            # sometimes announced its own answer on the Echo while the
+            # dispatcher separately spoke that same answer somewhere else
+            # (confirmed in the audit log). Off by default; turn on only to
+            # get explicit "announce X on the Echo" requests back.
+            enable_codex_echo_tools=os.environ.get("ENABLE_CODEX_ECHO_TOOLS", "false").lower() == "true",
+            # Which Echo answers an Alexa-originated request, and receives
+            # the away-ping. Blank means echo_server picks the first device
+            # it finds -- fine for a single-Echo household.
+            echo_device_name=os.environ.get("ECHO_DEVICE_NAME", "").strip(),
         )

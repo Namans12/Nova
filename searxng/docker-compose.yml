@@ -1,0 +1,32 @@
+# NOVA — self-hosted SearXNG for task #6 (web search), per spec.md section 5c.
+# Sourced from the current official template at
+# https://github.com/searxng/searxng/blob/master/container/docker-compose.yml
+# (the older searxng/searxng-docker repo is deprecated/superseded — see its
+# README — so this is the real, current upstream shape, not a guess).
+#
+# Read before touching: https://docs.searxng.org/admin/installation-docker.html
+name: searxng-nova
+
+services:
+  core:
+    container_name: searxng-nova-core
+    image: docker.io/searxng/searxng:${SEARXNG_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "${SEARXNG_PORT:-8080}:8080"
+    env_file: ./.env
+    volumes:
+      - ./core-config/:/etc/searxng/
+      - core-data:/var/cache/searxng/
+
+  valkey:
+    container_name: searxng-nova-valkey
+    image: docker.io/valkey/valkey:9-alpine
+    command: valkey-server --save 30 1 --loglevel warning
+    restart: unless-stopped
+    volumes:
+      - valkey-data:/data/
+
+volumes:
+  core-data:
+  valkey-data:

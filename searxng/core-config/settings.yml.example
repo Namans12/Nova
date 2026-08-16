@@ -1,0 +1,27 @@
+# NOVA's SearXNG instance settings, bind-mounted to /etc/searxng/settings.yml.
+# use_default_settings: true means every key NOT listed here inherits
+# SearXNG's own shipped default (searx/settings.yml in the searxng/searxng
+# repo) -- we only override what NOVA actually needs.
+use_default_settings: true
+
+search:
+  # Default is [html] only. mcp-searxng calls SearXNG's JSON API
+  # (?format=json); without "json" here that endpoint 403s -- this is the
+  # exact gotcha flagged in spec.md section 5c. Keeping html too so the
+  # normal web UI still works for manual debugging.
+  formats:
+    - html
+    - json
+
+server:
+  # Session/CSRF signing key, not a web-facing credential -- fine to live on
+  # disk for a loopback-only instance, but still a real secret, so this
+  # tracked copy is a placeholder (see README's SearXNG setup section for the
+  # one-time `cp` + generate-a-real-key step; searxng/core-config/settings.yml
+  # itself is gitignored, this .example is what's tracked).
+  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_e.g._python_-c_import_secrets;print(secrets.token_hex(32))"
+  # Default is already false (confirmed against searx/settings.yml), set
+  # explicitly here so it can't silently flip on and start gating the JSON
+  # API behind bot-detection/rate-limit logic that assumes a browser.
+  limiter: false
+  image_proxy: true
