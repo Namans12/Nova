@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,11 +14,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from voice_pc_agent.dispatcher import Dispatcher, _LOCAL_TOOL_NAMES  # noqa: E402
+from voice_pc_agent.command_recipes import CommandRecipeStore  # noqa: E402
 from voice_pc_agent.policy import Decision, PolicyResult, Tier  # noqa: E402
 
 
 class _Policy:
-    def evaluate(self, action: str) -> PolicyResult:
+    def evaluate(self, action: str, *, arguments: dict | None = None) -> PolicyResult:
         return PolicyResult(Decision.ALLOW, Tier.AUTO, "test")
 
 
@@ -92,6 +95,58 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["provider"], "openai-codex")
         self.assertEqual(calls[0]["model"], "gpt-5.6-luna")
         self.assertFalse(calls[0]["local_mode"])
+
+    async def test_repeat_recipe_skips_pi_and_replays_safe_action(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            dispatcher = Dispatcher(
+                ROOT,
+                True,
+                policy=_Policy(),
+                audit=_Audit(),
+                approvals=_Approvals(),
+                enable_gate=True,
+                recipe_store=CommandRecipeStore(Path(directory) / "recipes.sqlite3"),
+            )
+            await dispatcher.recipe_store.save(
+                "could you launch my browser",
+                "nova-actions_launch_app",
+                {"name": "chrome"},
+            )
+
+            async def should_not_call_pi(*args, **kwargs) -> str:
+                raise AssertionError("a stored safe recipe should not start Pi")
+
+            dispatcher._ask_pi = should_not_call_pi  # type: ignore[method-assign]
+            with patch("voice_pc_agent.dispatcher.launch_app", return_value={"launched": "chrome"}) as launch:
+                result = await dispatcher.handle("Could you launch my browser?")
+
+            self.assertEqual(result.category, "cached_action")
+            self.assertEqual(result.spoken, "Opened chrome.")
+            launch.assert_called_once_with("chrome")
+
+    async def test_successful_llm_action_is_learned_as_a_safe_recipe(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = CommandRecipeStore(Path(directory) / "recipes.sqlite3")
+            dispatcher = Dispatcher(
+                ROOT,
+                True,
+                policy=_Policy(),
+                audit=_Audit(),
+                approvals=_Approvals(),
+                recipe_store=store,
+            )
+            row = SimpleNamespace(
+                id=4,
+                outcome="completed",
+                action="nova-actions_launch_app",
+                utterance='nova-actions_launch_app({"name":"chrome"})',
+            )
+            await dispatcher._learn_recipe("please launch my browser", 0, [row])
+            recipe = await store.lookup("Please launch my browser!")
+
+            self.assertIsNotNone(recipe)
+            self.assertEqual(recipe.action, "nova-actions_launch_app")
+            self.assertEqual(recipe.arguments, {"name": "chrome"})
 
     def test_local_tool_surface_excludes_privileged_tools(self) -> None:
         self.assertIn("nova-actions_launch_app", _LOCAL_TOOL_NAMES)

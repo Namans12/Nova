@@ -10,6 +10,7 @@ import websockets
 
 from .approvals import ApprovalManager
 from .audit import AuditLog
+from .command_recipes import CommandRecipeStore
 from .config import Settings
 from .dispatcher import DispatchResult, Dispatcher
 from .gate import _connect_persistent_upstream_client, build_gate
@@ -186,6 +187,7 @@ async def run() -> None:
     settings = Settings.from_environment()
     policy = PolicyEngine()
     audit = AuditLog(settings.audit_db_path)
+    recipe_store = CommandRecipeStore(settings.recipe_db_path) if settings.enable_command_recipes else None
     approvals = ApprovalManager(
         ntfy_base_url=settings.ntfy_base_url,
         ntfy_topic=settings.ntfy_topic,
@@ -202,6 +204,7 @@ async def run() -> None:
         local_model_provider=settings.local_model_provider,
         local_model=settings.local_model,
         enable_codex_echo_tools=settings.enable_codex_echo_tools,
+        recipe_store=recipe_store,
     )
     # One answer device per channel. The PC-side channels (wake word,
     # triggers) answer on this machine; the Alexa channel answers on the

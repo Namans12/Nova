@@ -31,8 +31,8 @@ an action; completion must be verified in the PC agent log or audit database.
 
 - `worker`: `npm run typecheck` passes.
 - `worker`: `npx wrangler deploy --dry-run` passes.
-- `pc-agent`: built-in `unittest` suite passes (4 tests), including the
-  audited common-command fast path.
+- `pc-agent`: built-in `unittest` suite passes (6 tests), including the
+  audited fast path and safe recipe replay/learning checks.
 - `pc-agent`: scheduled task `NOVA Voice Agent` is running, the local gate is
   listening on port `8790`, and `health-nova.ps1` reports green.
 - `pc-agent`: after deliberately stopping the live NOVA child, the new
@@ -86,7 +86,7 @@ acceptance and the latency milestone.
 
 ## Latency milestone
 
-The first latency cycle is implemented and live:
+The latency cycle is implemented and live:
 
 - Exact, bounded phrases for opening common apps, opening known folders,
   locking the PC, and reading the time call the existing Tier-0 action
@@ -96,13 +96,17 @@ The first latency cycle is implemented and live:
   re-authentication, avoiding repeated Amazon device-discovery calls.
 - Worker and PC logs now include the command ID and relay/dispatch/speech/
   total timing stages without logging tokens.
+- A local SQLite recipe store learns successful narrow Tier-0 action calls.
+  Exact repeats skip Pi/LLM startup, re-run the current action through policy,
+  and delete themselves if the replay fails. It never stores arbitrary shell,
+  destructive, approval-requiring, web-answer, or Codex-output plans.
 - The scheduled task was restarted and `health-nova.ps1` is green with gate
   port `8790` and a fresh relay connection.
 
-The next measurement is an owner-by-ear test of `open Chrome`, `open Spotify`,
-`what time is it`, one arbitrary natural-language request, and one explicit
-Codex request. Compare the PC `total_ms` and Worker tail entries against the
-previous baseline before adding a persistent model session.
+The next measurement is an owner-by-ear test of a model-selected safe action
+followed by the exact repeat, plus `open Chrome`, `open Spotify`, one arbitrary
+natural-language request, and one explicit Codex request. Compare the PC
+`dispatch_ms`/`total_ms` values before adding a persistent model session.
 
 ## Latency baseline
 
@@ -116,9 +120,8 @@ The parallel audit found the dominant delay is not Alexa or Cloudflare:
   10–15 seconds after the PC action completes.
 - Local SAPI playback is not the bottleneck.
 
-The next performance cycle should implement narrowly bounded audited fast paths
-for common safe actions, cache the selected Echo device, and add stage timing.
-See [LATENCY_REPORT.md](LATENCY_REPORT.md) for the evidence and priorities.
+See [LATENCY_REPORT.md](LATENCY_REPORT.md) for the evidence, recipe boundary,
+and measurement plan.
 
 ## Baseline commands
 

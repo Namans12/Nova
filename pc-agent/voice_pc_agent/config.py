@@ -23,6 +23,8 @@ class Settings:
     approval_token: str
     approval_timeout_sec: float
     audit_db_path: Path
+    enable_command_recipes: bool
+    recipe_db_path: Path
     gate_host: str
     gate_port: int
     enable_gate: bool
@@ -96,6 +98,12 @@ class Settings:
             approval_token=approval_token,
             approval_timeout_sec=float(os.environ.get("APPROVAL_TIMEOUT_SEC", "120")),
             audit_db_path=Path(os.environ.get("AUDIT_DB_PATH", "audit-log.sqlite3")),
+            # Store only successfully completed, safe NOVA action recipes
+            # locally. This saves future LLM startup for exact repeats while
+            # never caching arbitrary shell commands, web answers, or Codex
+            # output. Set false to disable the feature without deleting its DB.
+            enable_command_recipes=os.environ.get("ENABLE_COMMAND_RECIPES", "true").lower() == "true",
+            recipe_db_path=Path(os.environ.get("RECIPE_DB_PATH", "command-recipes.sqlite3")),
             gate_host=os.environ.get("GATE_HOST", "127.0.0.1"),
             gate_port=int(os.environ.get("GATE_PORT", "8790")),
             # Off by default, same convention as ENABLE_PI_AGENT: the gate

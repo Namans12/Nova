@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 from .approvals import ApprovalManager
 from .actions_server import get_time, launch_app, lock, open_folder
 from .audit import AuditLog
+from .command_recipes import CommandRecipeStore, is_cacheable_recipe
 from .policy import (
     COGMEM_PREFIX,
     DUCKDUCKGO_PREFIX,
@@ -162,6 +164,7 @@ class Dispatcher:
         local_model_provider: str = "ollama",
         local_model: str = "qwen3:4b-instruct",
         enable_codex_echo_tools: bool = False,
+        recipe_store: CommandRecipeStore | None = None,
     ) -> None:
         self.workspace = workspace
         self.enable_pi_agent = enable_pi_agent
@@ -186,6 +189,7 @@ class Dispatcher:
         # the real audit log. Turn on only to get explicit "announce X on
         # the Echo" requests working again.
         self.enable_codex_echo_tools = enable_codex_echo_tools
+        self.recipe_store = recipe_store
 
     async def handle(
         self,
@@ -218,6 +222,16 @@ class Dispatcher:
             fast = await self._try_fast_action(utterance)
             if fast is not None:
                 return fast
+            if self.recipe_store is not None and location is None:
+                recipe = await self.recipe_store.lookup(utterance)
+                if recipe is not None:
+                    replay = await self._run_nova_action(
+                        utterance, recipe.action, recipe.arguments, category="cached_action",
+                    )
+                    if replay.category == "cached_action":
+                        await self.recipe_store.touch(recipe.key)
+                        return replay
+                    await self.recipe_store.delete(recipe.key)
 
         gated = await self._gate("codex_read_only", utterance, f"Ask Codex: {agent_prompt[:120]}")
         if gated is not None:
@@ -258,6 +272,8 @@ class Dispatcher:
         took_real_action = any(
             row.id > watermark and row.action in ONGOING_ACTION_TOOLS for row in after
         )
+        if self.recipe_store is not None and not is_explicit_codex_request and location is None:
+            await self._learn_recipe(utterance, watermark, after)
         return DispatchResult(spoken, "codex_read_only", took_real_action=took_real_action)
 
     @staticmethod
@@ -307,8 +323,28 @@ class Dispatcher:
         if spec is None:
             return None
         action, argument = spec
-        action_name = f"{NOVA_ACTIONS_PREFIX}{action}"
-        policy_result = self.policy.evaluate(action_name)
+        arguments = (
+            {"name": argument} if action == "launch_app" else
+            {"path": argument} if action == "open_folder" else
+            {}
+        )
+        return await self._run_nova_action(
+            utterance, f"{NOVA_ACTIONS_PREFIX}{action}", arguments,
+            category="fast_action", remember=True,
+        )
+
+    async def _run_nova_action(
+        self,
+        utterance: str,
+        action_name: str,
+        arguments: dict,
+        *,
+        category: str,
+        remember: bool = False,
+    ) -> DispatchResult:
+        if not is_cacheable_recipe(action_name, arguments):
+            return DispatchResult("That action cannot be safely replayed.", "denied")
+        policy_result = self.policy.evaluate(action_name, arguments=arguments)
         row_id = await self.audit.record(
             utterance=utterance,
             action=action_name,
@@ -329,16 +365,17 @@ class Dispatcher:
                 return DispatchResult("Approval was denied or timed out.", "denied")
 
         try:
+            action = action_name.removeprefix(NOVA_ACTIONS_PREFIX)
             if action == "launch_app":
-                data = await asyncio.to_thread(launch_app, argument or "")
-                spoken = f"Opened {argument}."
+                await asyncio.to_thread(launch_app, arguments["name"])
+                spoken = f"Opened {arguments['name']} .".replace(" .", ".")
                 took_real_action = True
             elif action == "open_folder":
-                data = await asyncio.to_thread(open_folder, argument or "")
-                spoken = f"Opened the {argument} folder."
+                await asyncio.to_thread(open_folder, arguments["path"])
+                spoken = f"Opened the {arguments['path']} folder."
                 took_real_action = True
             elif action == "lock":
-                data = await asyncio.to_thread(lock)
+                await asyncio.to_thread(lock)
                 spoken = "Computer locked."
                 took_real_action = True
             else:
@@ -346,20 +383,41 @@ class Dispatcher:
                 spoken = f"The time is {data['spoken']}."
                 took_real_action = False
             await self.audit.resolve(row_id, "completed")
-            return DispatchResult(spoken, "fast_action", took_real_action=took_real_action)
+            if remember and self.recipe_store is not None:
+                await self.recipe_store.save(utterance, action_name, arguments)
+            return DispatchResult(spoken, category, took_real_action=took_real_action)
         except Exception:
             # Keep implementation/path details out of speech while retaining
             # a useful failure state in the audit trail.
             await self.audit.resolve(row_id, "failed")
+            action = action_name.removeprefix(NOVA_ACTIONS_PREFIX)
             if action == "launch_app":
-                spoken = f"I couldn't open {argument}."
+                spoken = f"I couldn't open {arguments['name']}."
             elif action == "open_folder":
-                spoken = f"I couldn't open the {argument} folder."
+                spoken = f"I couldn't open the {arguments['path']} folder."
             elif action == "lock":
                 spoken = "I couldn't lock the computer."
             else:
                 spoken = "I couldn't read the time."
-            return DispatchResult(spoken, "fast_action_error")
+            return DispatchResult(spoken, f"{category}_error")
+
+    async def _learn_recipe(self, utterance: str, watermark: int, rows: list) -> None:
+        """Remember one successful narrow action selected by the LLM."""
+        if self.recipe_store is None:
+            return
+        for row in rows:
+            if row.id <= watermark or row.outcome != "completed":
+                continue
+            marker = f"{row.action}("
+            if not row.utterance.startswith(marker) or not row.utterance.endswith(")"):
+                continue
+            try:
+                arguments = json.loads(row.utterance[len(marker):-1])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if is_cacheable_recipe(row.action, arguments):
+                await self.recipe_store.save(utterance, row.action, arguments)
+                return
 
     async def _gate(self, action: str, utterance: str, detail: str) -> DispatchResult | None:
         """Evaluate `action` against the policy engine and log the decision.

@@ -134,8 +134,13 @@ class PolicyGateMiddleware(Middleware):
         )
 
         if result.decision is Decision.ALLOW:
-            await self._audit.resolve(row_id, "allowed")
-            return await call_next(context)
+            try:
+                tool_result = await call_next(context)
+            except Exception:
+                await self._audit.resolve(row_id, "failed")
+                raise
+            await self._audit.resolve(row_id, "failed" if getattr(tool_result, "is_error", False) else "completed")
+            return tool_result
 
         if result.decision is Decision.DENY:
             await self._audit.resolve(row_id, "denied")

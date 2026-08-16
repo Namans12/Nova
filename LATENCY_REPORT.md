@@ -26,13 +26,28 @@ completion. The Cloudflare relay is not the primary bottleneck.
   re-authentication instead of being discovered for every response.
 - Worker broker acceptance logs and PC logs now carry the command ID plus
   relay, dispatch, speech, and total timings.
+- A local recipe store now learns successful calls to NOVA's narrow Tier-0
+  action tools. Exact future repeats replay the action without starting Pi;
+  the replay still re-evaluates policy, and failed/stale recipes are deleted.
+
+## Recipe-memory boundary
+
+This is intentionally not a general answer cache. NOVA does not store or
+replay weather/news answers, Codex output, credentials, arbitrary shell or
+process commands, Echo announcements, or destructive/approval-requiring
+plans. The current recipe database contains only bounded calls to
+`launch_app`, known-folder `open_folder`, `lock`, and `get_time`. Disable it
+with `ENABLE_COMMAND_RECIPES=false`; the local database is
+`RECIPE_DB_PATH` (default `command-recipes.sqlite3`).
 
 ## Next measurement
 
-Run the owner acceptance matrix and compare `total_ms` in `pc-agent/agent-error.log`
-with the previous baseline. If ordinary natural-language requests remain slow
-after the fast paths, consider a persistent local model/session; do not add it
-before measuring because it increases memory and lifecycle complexity.
+Run the owner acceptance matrix twice for one safe action: first with a
+paraphrase that reaches the model, then repeat the exact phrase. Compare
+`dispatch_ms`/`total_ms` in `pc-agent/agent-error.log`. If ordinary
+natural-language requests remain slow after fast paths and recipe hits,
+consider a persistent local model/session; do not add it before measuring
+because it increases memory and lifecycle complexity.
 
 ## Constraints
 
