@@ -32,49 +32,45 @@ an action; completion must be verified in the PC agent log or audit database.
 - `worker`: `npm run typecheck` passes.
 - `worker`: `npx wrangler deploy --dry-run` passes.
 - `pc-agent`: built-in `unittest` suite passes (3 tests).
-- `pc-agent`: scheduled task `NOVA Voice Agent` reports last result `0` and the
-  local gate is listening on port `8790`.
+- `pc-agent`: scheduled task `NOVA Voice Agent` is running, the local gate is
+  listening on port `8790`, and `health-nova.ps1` reports green.
 - `pc-agent`: after deliberately stopping the live NOVA child, the new
   foreground restart loop brought it back, restored port `8790`, and logged a
   fresh relay connection.
 - `pytest` is not installed in the PC agent environment; do not report a
   pytest run as a failure of the application.
+- Cloudflare Worker release `df4666dd-608c-4637-8146-90cbb570f325` is deployed
+  from commit `dd09fc8`; `/health` returns `{ "ok": true }`.
 
 ## Gaps that remain
 
-1. **Release provenance.** Cloudflare's version list currently ends at the
-   August 10 deployment (`8625b73d-8921-49ff-b95c-d6569b0f15ac`), while the
-   working tree contains later source changes. The live system works, but the
-   deployed artifact and repository are not yet one reproducible release.
-2. **Owner security gate.** `OWNER_PERSON_ID` is optional and has not been
+1. **Owner security gate.** `OWNER_PERSON_ID` is optional and has not been
    enabled. Alexa household voice recognition must be configured first, then
    the owner's `personId` must be captured and stored as a Worker secret.
-3. **Tier-1 approval configuration.** Approval behavior is fail-closed, but a
+2. **Tier-1 approval configuration.** Approval behavior is fail-closed, but a
    real `NTFY_TOPIC`/`APPROVAL_TOKEN` setup is not part of the always-on
    baseline unless explicitly configured in the local `.env`.
-4. **Audio acceptance.** Echo speech has been reached through the relay, but
+3. **Audio acceptance.** Echo speech has been reached through the relay, but
    the end-to-end latency and the “one answer device” behavior still need an
    owner-by-ear acceptance check after a cold restart.
-5. **Repository hygiene.** The worktree contains a large set of uncommitted
-   modifications, generated logs, vendored/submodule content, and deleted
-   legacy Lambda files. It needs a deliberate release commit; blindly adding
-   everything would risk committing credentials or generated artifacts.
+4. **Repository hygiene.** The worktree still contains generated logs, runtime
+   state, and unrelated cloned projects outside the scoped release; these
+   remain intentionally uncommitted.
 
 ## Next milestone: reproducible, self-healing NOVA release
 
 The next outcome is not another capability. It is: “after a reboot, the exact
 tested Worker and PC agent start, reconnect, and recover from a child crash,
-with a documented release and a visible health check.” The supervisor and
-health-check portions are now implemented and verified; release provenance
-and the scoped commit remain.
+with a documented release and a visible health check.” This milestone is now
+complete for the current release; the remaining work is security/audio
+acceptance and the latency milestone.
 
 ### Execution cycle
 
-1. Separate source from generated/runtime files and make a scoped release
-   commit. Keep `.env`, session data, SQLite databases, logs, models, and
-   caches ignored.
-2. Deploy the current Worker source after the dry-run, record its version ID,
-   and smoke-test `/health`, Alexa launch, and one safe command.
+1. **Done:** scoped release commit `dd09fc8`; secrets, runtime state, logs,
+   models, caches, and unrelated clones were excluded.
+2. **Done:** Worker release `df4666dd-608c-4637-8146-90cbb570f325` deployed and
+   `/health` smoke-tested successfully.
 3. **Done:** `start-nova.ps1` now owns a foreground child and restarts it after
    failures; recovery was verified by terminating the live child.
 4. **Done:** `health-nova.ps1` checks Worker reachability, WebSocket
