@@ -4,6 +4,7 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,13 +55,24 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
             return "local result"
 
         dispatcher._ask_pi = fake_ask  # type: ignore[method-assign]
-        result = await dispatcher.handle("open Chrome")
+        result = await dispatcher.handle("what's the weather")
 
         self.assertEqual(result.spoken, "local result")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["provider"], "ollama")
         self.assertEqual(calls[0]["model"], "qwen3:4b-instruct")
         self.assertTrue(calls[0]["local_mode"])
+
+    async def test_common_open_phrase_uses_audited_fast_path(self) -> None:
+        dispatcher = self.make_dispatcher()
+        dispatcher.enable_gate = True
+        with patch("voice_pc_agent.dispatcher.launch_app", return_value={"launched": "chrome"}) as launch:
+            result = await dispatcher.handle("open Chrome")
+
+        self.assertEqual(result.spoken, "Opened chrome.")
+        self.assertEqual(result.category, "fast_action")
+        self.assertTrue(result.took_real_action)
+        launch.assert_called_once_with("chrome")
 
     async def test_explicit_codex_request_stays_on_cloud_provider(self) -> None:
         dispatcher = self.make_dispatcher()

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .approvals import ApprovalManager
+from .actions_server import get_time, launch_app, lock, open_folder
 from .audit import AuditLog
 from .policy import (
     COGMEM_PREFIX,
@@ -129,17 +130,13 @@ class Dispatcher:
     """Route every utterance to Codex/Pi, which reaches real actions only
     through the gate's tools.
 
-    Used to also answer "lock", "open <app>", and "what time is it" directly
-    with a hand-maintained regex + a hardcoded app-name dict, entirely
-    bypassing Codex -- removed deliberately: the dict broke on any app not
-    already in it ("open settings", "open qbittorrent" both failed), and a
-    hardcoded intent-matcher never generalizes to phrasing nobody
-    anticipated. Codex now decides intent for every utterance; the three
-    tools it needs for those same safe, instant intents
-    (lock/launch_app/get_time) live in actions_server.py as their own
-    narrow, still-Tier-0 gate tools, so removing the hardcoded matching
-    trades away staleness, not speed or safety -- see that module's
-    docstring for why they exist as tools rather than staying in this file.
+    A very small set of unambiguous, Tier-0 phrases (open Chrome/Spotify,
+    open a known folder, lock the PC, and tell the time) is handled directly
+    by the same narrow implementations in actions_server.py. This avoids
+    starting a fresh Pi process for the commonest local actions. The matcher
+    is deliberately bounded: arbitrary app names, shell commands, and every
+    ambiguous phrase still go through Codex/Pi and the normal gate. Explicit
+    "ask Codex ..." requests always bypass these fast paths.
 
     Every action -- even today's harmless ones -- passes through the same
     policy gate (task #7) that will later stand between voice and real
@@ -213,6 +210,15 @@ class Dispatcher:
                 return DispatchResult("Codex requests are disabled on this computer.", "codex_disabled")
             return DispatchResult("That command is not in the approved voice allowlist.", "rejected")
 
+        # Keep the latency-sensitive, low-risk desktop intents off the fresh
+        # Pi/MCP startup path. This is an optimization only for exact,
+        # bounded phrases; the policy/audit decision is still made immediately
+        # before the action, and all other utterances use the normal agent.
+        if not is_explicit_codex_request and self.enable_gate:
+            fast = await self._try_fast_action(utterance)
+            if fast is not None:
+                return fast
+
         gated = await self._gate("codex_read_only", utterance, f"Ask Codex: {agent_prompt[:120]}")
         if gated is not None:
             return gated
@@ -253,6 +259,107 @@ class Dispatcher:
             row.id > watermark and row.action in ONGOING_ACTION_TOOLS for row in after
         )
         return DispatchResult(spoken, "codex_read_only", took_real_action=took_real_action)
+
+    @staticmethod
+    def _fast_action_spec(utterance: str) -> tuple[str, str | None] | None:
+        """Return (action, argument) only for deliberately narrow phrases."""
+        text = re.sub(r"[.!?]+$", "", utterance.strip(), flags=re.IGNORECASE)
+        if not text:
+            return None
+
+        app = re.fullmatch(
+            r"(?:please\s+)?(?:to\s+)?(?:open|launch|start)\s+(?:the\s+)?"
+            r"(chrome|google\s+chrome|spotify|notepad|vs\s+code|visual\s+studio\s+code)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if app:
+            return "launch_app", re.sub(r"\s+", " ", app.group(1)).lower()
+
+        folder = re.fullmatch(
+            r"(?:please\s+)?(?:open|show|go\s+to|navigate\s+to)\s+(?:the\s+)?"
+            r"(downloads|documents|desktop|pictures|music|videos)(?:\s+(?:folder|directory))?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if folder:
+            return "open_folder", folder.group(1).lower()
+
+        if re.fullmatch(
+            r"(?:please\s+)?(?:lock(?:\s+the)?\s+(?:computer|pc|laptop|workstation)|"
+            r"lock\s+(?:computer|pc|laptop|workstation))",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            return "lock", None
+
+        if re.fullmatch(
+            r"(?:please\s+)?(?:what(?:'s|\s+is)\s+the\s+time|what\s+time\s+is\s+it|"
+            r"current\s+time|tell\s+me\s+the\s+time)",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            return "get_time", None
+        return None
+
+    async def _try_fast_action(self, utterance: str) -> DispatchResult | None:
+        spec = self._fast_action_spec(utterance)
+        if spec is None:
+            return None
+        action, argument = spec
+        action_name = f"{NOVA_ACTIONS_PREFIX}{action}"
+        policy_result = self.policy.evaluate(action_name)
+        row_id = await self.audit.record(
+            utterance=utterance,
+            action=action_name,
+            tier=policy_result.tier.value,
+            decision=policy_result.decision.value,
+            reason=policy_result.reason,
+        )
+        if policy_result.decision is Decision.DENY:
+            await self.audit.resolve(row_id, "denied")
+            return DispatchResult("That action is not allowed from voice.", "denied")
+        if policy_result.decision is Decision.ASK:
+            if not self.approvals.configured:
+                await self.audit.resolve(row_id, "denied_no_approval_transport")
+                return DispatchResult("That needs approval, but approvals aren't set up yet.", "denied")
+            outcome = await self.approvals.request(f"NOVA fast action: {utterance[:120]}")
+            if not outcome.approved:
+                await self.audit.resolve(row_id, f"not_approved:{outcome.reason}")
+                return DispatchResult("Approval was denied or timed out.", "denied")
+
+        try:
+            if action == "launch_app":
+                data = await asyncio.to_thread(launch_app, argument or "")
+                spoken = f"Opened {argument}."
+                took_real_action = True
+            elif action == "open_folder":
+                data = await asyncio.to_thread(open_folder, argument or "")
+                spoken = f"Opened the {argument} folder."
+                took_real_action = True
+            elif action == "lock":
+                data = await asyncio.to_thread(lock)
+                spoken = "Computer locked."
+                took_real_action = True
+            else:
+                data = await asyncio.to_thread(get_time)
+                spoken = f"The time is {data['spoken']}."
+                took_real_action = False
+            await self.audit.resolve(row_id, "completed")
+            return DispatchResult(spoken, "fast_action", took_real_action=took_real_action)
+        except Exception:
+            # Keep implementation/path details out of speech while retaining
+            # a useful failure state in the audit trail.
+            await self.audit.resolve(row_id, "failed")
+            if action == "launch_app":
+                spoken = f"I couldn't open {argument}."
+            elif action == "open_folder":
+                spoken = f"I couldn't open the {argument} folder."
+            elif action == "lock":
+                spoken = "I couldn't lock the computer."
+            else:
+                spoken = "I couldn't read the time."
+            return DispatchResult(spoken, "fast_action_error")
 
     async def _gate(self, action: str, utterance: str, detail: str) -> DispatchResult | None:
         """Evaluate `action` against the policy engine and log the decision.

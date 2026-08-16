@@ -31,7 +31,8 @@ an action; completion must be verified in the PC agent log or audit database.
 
 - `worker`: `npm run typecheck` passes.
 - `worker`: `npx wrangler deploy --dry-run` passes.
-- `pc-agent`: built-in `unittest` suite passes (3 tests).
+- `pc-agent`: built-in `unittest` suite passes (4 tests), including the
+  audited common-command fast path.
 - `pc-agent`: scheduled task `NOVA Voice Agent` is running, the local gate is
   listening on port `8790`, and `health-nova.ps1` reports green.
 - `pc-agent`: after deliberately stopping the live NOVA child, the new
@@ -39,8 +40,8 @@ an action; completion must be verified in the PC agent log or audit database.
   fresh relay connection.
 - `pytest` is not installed in the PC agent environment; do not report a
   pytest run as a failure of the application.
-- Cloudflare Worker release `df4666dd-608c-4637-8146-90cbb570f325` is deployed
-  from commit `dd09fc8`; `/health` returns `{ "ok": true }`.
+- Cloudflare Worker release `a8be8db1-8335-4af2-b135-b0914a8334ce` is deployed
+  with broker-acceptance timing logs; `/health` returns `{ "ok": true }`.
 
 ## Gaps that remain
 
@@ -52,7 +53,8 @@ an action; completion must be verified in the PC agent log or audit database.
    baseline unless explicitly configured in the local `.env`.
 3. **Audio acceptance.** Echo speech has been reached through the relay, but
    the end-to-end latency and the “one answer device” behavior still need an
-   owner-by-ear acceptance check after a cold restart.
+   owner-by-ear acceptance check after a cold restart. The new logs expose
+   relay, dispatch, speech, and total timings for that check.
 4. **Repository hygiene.** The worktree still contains generated logs, runtime
    state, and unrelated cloned projects outside the scoped release; these
    remain intentionally uncommitted.
@@ -82,6 +84,26 @@ acceptance and the latency milestone.
 6. Enable `OWNER_PERSON_ID` only after the owner has completed Alexa voice
    recognition; then repeat the acceptance matrix with an unrecognized voice.
 
+## Latency milestone
+
+The first latency cycle is implemented and live:
+
+- Exact, bounded phrases for opening common apps, opening known folders,
+  locking the PC, and reading the time call the existing Tier-0 action
+  implementations directly after a policy/audit decision. Explicit “ask
+  Codex ...” requests and ambiguous phrases still use the normal Pi path.
+- Echo device selection is cached between responses and invalidated on
+  re-authentication, avoiding repeated Amazon device-discovery calls.
+- Worker and PC logs now include the command ID and relay/dispatch/speech/
+  total timing stages without logging tokens.
+- The scheduled task was restarted and `health-nova.ps1` is green with gate
+  port `8790` and a fresh relay connection.
+
+The next measurement is an owner-by-ear test of `open Chrome`, `open Spotify`,
+`what time is it`, one arbitrary natural-language request, and one explicit
+Codex request. Compare the PC `total_ms` and Worker tail entries against the
+previous baseline before adding a persistent model session.
+
 ## Latency baseline
 
 The parallel audit found the dominant delay is not Alexa or Cloudflare:
@@ -107,6 +129,7 @@ npx wrangler deploy --dry-run
 
 cd ..
 & .\pc-agent\.venv\Scripts\python.exe -m unittest discover -s .\pc-agent\tests -p 'test_*.py'
+& powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\pc-agent\health-nova.ps1
 Get-ScheduledTask -TaskName 'NOVA Voice Agent'
 Get-NetTCPConnection -LocalPort 8790 -State Listen
 ```

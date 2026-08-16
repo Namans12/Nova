@@ -230,7 +230,15 @@ async function deliverToBroker(broker: DurableObjectStub<CommandBroker>, envelop
     body: JSON.stringify(envelope),
     headers: { "content-type": "application/json" },
   });
-  return response.status === 202;
+  const accepted = response.status === 202;
+  if (envelope.type === "command") {
+    console.log(accepted ? "Broker accepted command" : "Broker rejected command", {
+      id: envelope.id,
+      status: response.status,
+      requestedAt: envelope.requestedAt,
+    });
+  }
+  return accepted;
 }
 
 async function dispatchCommand(broker: DurableObjectStub<CommandBroker>, envelope: CommandEnvelope): Promise<boolean> {

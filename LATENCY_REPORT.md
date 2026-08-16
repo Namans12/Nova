@@ -17,19 +17,24 @@ completion. The Cloudflare relay is not the primary bottleneck.
 | Echo speech | Amazon communication-settings retries add roughly 10–15 seconds in current logs. |
 | Local speech | SAPI playback is local and comparatively fast. |
 
-## Highest-impact next changes
+## Implemented in the first latency cycle
 
-1. Add narrowly bounded, audited fast paths for common Tier-0 commands:
-   `open Chrome`, `open Spotify`, `open folder`, `lock`, and `what time is it`.
-   Ambiguous requests must remain on Qwen/Codex and the same policy/audit path.
-2. Cache the selected Echo device in `echo_server.py`; refresh only on an
-   authentication or device failure instead of refreshing on every response.
-3. Add one correlation ID and stage timestamps across Worker receipt, broker
-   enqueue, PC receipt, dispatch, tool completion, and speech completion.
-4. Consider a persistent local model/session only after the fast paths and
-   device cache are measured.
+- Narrowly bounded, audited fast paths now cover common Chrome/Spotify/app,
+  known-folder, lock, and time phrases. Ambiguous requests remain on
+  Qwen/Codex and explicit Codex requests always bypass the fast paths.
+- The selected Echo device is cached in `echo_server.py` and refreshed after
+  re-authentication instead of being discovered for every response.
+- Worker broker acceptance logs and PC logs now carry the command ID plus
+  relay, dispatch, speech, and total timings.
+
+## Next measurement
+
+Run the owner acceptance matrix and compare `total_ms` in `pc-agent/agent-error.log`
+with the previous baseline. If ordinary natural-language requests remain slow
+after the fast paths, consider a persistent local model/session; do not add it
+before measuring because it increases memory and lifecycle complexity.
 
 ## Constraints
 
-Fast paths must call the existing audited narrow tools in `actions_server.py`;
-they must not bypass the policy engine or expand arbitrary shell access.
+Fast paths call the existing narrow tools in `actions_server.py` only after a
+policy evaluation and audit record; they do not expand arbitrary shell access.

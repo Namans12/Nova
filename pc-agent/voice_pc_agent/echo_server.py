@@ -54,6 +54,12 @@ mcp = FastMCP("echo")
 
 _session: ClientSession | None = None
 _api: AmazonEchoApi | None = None
+# Device metadata is stable for normal command traffic. Refreshing it on
+# every speak/announce forced aioamazondevices to perform several Amazon API
+# calls (and, in practice, sometimes its retry backoff) before every answer.
+# Keep the selected device object warm and invalidate it only when the session
+# has to be re-authenticated.
+_device_cache: dict[str, object] = {}
 
 
 def _load_login_data() -> dict | None:
@@ -91,14 +97,19 @@ async def _get_api() -> AmazonEchoApi:
 
 
 async def _pick_device(api: AmazonEchoApi, device_name: str | None):
+    target_name = (device_name or DEFAULT_DEVICE_NAME).strip().lower()
+    if target_name in _device_cache:
+        return _device_cache[target_name]
     devices = await api.get_devices_data()
     if not devices:
         raise RuntimeError("No Echo devices found on this account.")
-    target_name = (device_name or DEFAULT_DEVICE_NAME).strip().lower()
     if not target_name:
-        return next(iter(devices.values()))
+        device = next(iter(devices.values()))
+        _device_cache[target_name] = device
+        return device
     for device in devices.values():
         if device.account_name.strip().lower() == target_name:
+            _device_cache[target_name] = device
             return device
     available = ", ".join(sorted(d.account_name for d in devices.values()))
     raise RuntimeError(f"No Echo device named {device_name!r}. Available: {available}")
@@ -113,6 +124,7 @@ async def _with_reauth_retry(coro_factory):
     try:
         return await coro_factory(api)
     except CannotAuthenticate:
+        _device_cache.clear()
         await api.login.login_mode_stored_data()
         return await coro_factory(api)
 

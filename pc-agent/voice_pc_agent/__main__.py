@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime, timezone
 
 import websockets
 
@@ -115,6 +117,21 @@ async def _handle_message(
     if not isinstance(utterance, str):
         logging.warning("Ignored malformed relay command")
         return
+    command_id = payload.get("id")
+    requested_at = payload.get("requestedAt")
+    received_at = time.perf_counter()
+    relay_ms = None
+    if isinstance(requested_at, str):
+        try:
+            requested_dt = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
+            relay_ms = (datetime.now(timezone.utc) - requested_dt.astimezone(timezone.utc)).total_seconds() * 1000
+        except ValueError:
+            pass
+    logging.info(
+        "Received voice command id=%s relay_ms=%s",
+        command_id or "(unknown)",
+        f"{relay_ms:.1f}" if relay_ms is not None else "unknown",
+    )
     location = payload.get("location")
     if not isinstance(location, dict):
         location = None
@@ -124,6 +141,7 @@ async def _handle_message(
     ):
         location = None
     try:
+        dispatch_started = time.perf_counter()
         if location:
             result = await dispatcher.handle(
                 utterance,
@@ -137,8 +155,15 @@ async def _handle_message(
                 utterance,
                 history=history if isinstance(history, list) else None,
             )
-        logging.info("Completed voice action category=%s", result.category)
+        dispatch_ms = (time.perf_counter() - dispatch_started) * 1000
+        speech_started = time.perf_counter()
         await speaker.say(result.spoken)
+        speech_ms = (time.perf_counter() - speech_started) * 1000
+        total_ms = (time.perf_counter() - received_at) * 1000
+        logging.info(
+            "Completed voice action id=%s category=%s dispatch_ms=%.1f speech_ms=%.1f total_ms=%.1f",
+            command_id or "(unknown)", result.category, dispatch_ms, speech_ms, total_ms,
+        )
     except Exception:
         logging.exception("Voice command failed")
         result = DispatchResult("That command could not be completed.", "error")
