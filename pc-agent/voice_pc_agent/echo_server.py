@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -140,6 +141,34 @@ async def list_devices() -> dict:
             for d in devices.values()
         ]
     }
+
+
+async def warm_cache(device_name: str | None = None) -> None:
+    """Pre-populate the device cache once at startup, before any real
+    request can arrive.
+
+    Found live: the very first speak() in a fresh process pays the full
+    get_devices_data() cost this module's own _device_cache comment already
+    describes -- confirmed at ~22.5s in a real run (Amazon's communications-
+    preferences refresh, with its own retry backoff, for every device on
+    the account, not just the target one). That is longer than Alexa's own
+    reprompt-listening window, so the owner's very next spoken instruction
+    can arrive before NOVA's first answer is even heard, and Alexa silently
+    stops listening in the meantime. Paying this cost once during startup,
+    when nobody is mid-conversation, means every real answer for the rest
+    of this process's life is fast instead of just the first one.
+
+    A silent no-op if Echo isn't registered yet or the account can't be
+    reached right now -- consistent with every other tool in this module;
+    a real speak() call will surface and retry the actual error later.
+    """
+    if not LOGIN_DATA_PATH.exists():
+        return
+    try:
+        api = await _get_api()
+        await _pick_device(api, device_name)
+    except Exception:
+        logging.warning("Echo device cache warm-up failed; the first real speak() will retry", exc_info=True)
 
 
 @mcp.tool

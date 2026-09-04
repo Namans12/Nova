@@ -15,6 +15,7 @@ from .audit import AuditLog
 from .command_recipes import CommandRecipeStore
 from .config import Settings
 from .dispatcher import DispatchResult, Dispatcher
+from . import echo_server
 from .gate import _connect_persistent_upstream_client, build_gate
 from .local_voice import EchoVoice, LocalVoice
 from .policy import PolicyEngine
@@ -221,6 +222,11 @@ async def run() -> None:
     local_speaker.start()
     echo_speaker = EchoVoice(settings.echo_device_name)
     echo_speaker.start()
+    # Pay Echo's ~20s device-cache cold-start cost now, during startup,
+    # rather than during the owner's first real conversation -- see
+    # echo_server.warm_cache's docstring for the measured failure this
+    # caused (a slow first answer outlasting Alexa's own reprompt window).
+    await echo_server.warm_cache(settings.echo_device_name)
     if not approvals.configured:
         logging.warning("NTFY_TOPIC is not set; tier-1 actions will be denied until approvals are configured")
 
