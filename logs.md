@@ -759,3 +759,24 @@ My first real-gate test asserted on the tool's RETURN VALUE, but fastmcp *raises
 - `nova-task.xml`'s registered Scheduled Task still launches `start-nova.ps1` directly, not `NovaLauncher.exe` -- the currently-running instance was started by hand, not through the self-healing path built earlier this session. Reboot behavior is therefore untested against the newer launcher.
 - `youtube_play` picks yt-dlp's single top search result with no ranking/filtering beyond what YouTube's own search returns -- ambiguous queries ("play some music") will play whatever that happens to be, not a curated choice.
 
+---
+
+## 2026-09-04 23:20 — General-agent reliability: reinforced action-taking, and a real local-model-outage bug found while verifying it
+**Author:** Claude (session continuation)
+**Task:** none -- ad hoc, second of three items the owner asked for after the youtube_play fix
+**Changed:**
+- `dispatcher.py` -- strengthened the Codex system prompt (`_ask_pi`'s `policy` string): explicit "this is a single spoken turn, you cannot ask a clarifying question" framing, and an explicit MUST-call-a-tool instruction when the request implies any real action, with an instruction to act on the single most reasonable interpretation of garbled/unclear wording rather than falling back to a purely conversational answer.
+- `dispatcher.py` -- new `_local_model_reachable()`: a short-timeout (1.5s) reachability check against Ollama's `/api/tags` before `.handle()` is allowed to route a request to the local Qwen model. `use_local_model` now requires this to be true.
+- `dispatcher.py` -- `_ask_pi` now logs the real stderr (truncated) whenever `pi` exits non-zero, instead of discarding it; the spoken message to the user is unchanged (still generic, never reads a stack trace aloud).
+
+**Why:** The owner asked to harden the general-agent path so it reliably acts instead of just talking -- the same failure class as the youtube_play bug, just not yet fixed at the source. While verifying the prompt change live, a second, independent, real bug turned up: `ENABLE_LOCAL_MODEL=true` in `.env`, but Ollama is not currently running on this machine. Since `_requires_full_agent()` only matches file/folder-shaped requests, almost every OTHER utterance (not just file ones) was being routed to the dead local model and failing with a hard, misleading "Codex is unavailable. Check the Pi login on the computer." -- a message that has nothing to do with the actual cause and, before this entry's stderr logging, couldn't be told apart from a real Codex/pi-login problem without manually reproducing the exact subprocess call. This is a plausible SECOND explanation for some fraction of "NOVA did nothing" reports beyond the youtube_play case, on any machine/session where Ollama isn't running.
+**Verified:**
+- Confirmed live: `Invoke-RestMethod http://127.0.0.1:11434/api/tags` fails to connect; no `ollama` process running.
+- Reproduced the exact failure by calling `dispatcher.handle("open notepad and type hello nova")` directly (a phrase with no file/folder keyword, so it was being routed to the local model): got the generic "Check the Pi login" message.
+- Called `_ask_pi()` directly (bypassing local-model routing, going straight to the real openai-codex/gpt-5.6-luna agent) with the SAME phrase and the reinforced prompt: it actually opened Notepad and typed the text -- `took_real_action` proof, not just a plausible-sounding answer.
+- After adding `_local_model_reachable()`: re-ran `dispatcher.handle("open notepad and type hello nova")` unchanged (Ollama still down) -- now correctly falls back to the full agent, `category=codex_read_only`, `took_real_action=True`, really opened Notepad and typed "hello nova". Real side effect on the owner's PC, disclosed to them at the time.
+**Open issues / follow-ups:**
+- Ollama itself is still not running on this machine -- local-model requests will keep silently falling back to the (slower, costs real Codex usage) full agent until it's started again. Not fixed here since starting/managing that service wasn't part of the ask.
+- The reinforced prompt is a instruction change to a probabilistic model, not a guarantee -- it measurably fixed the one case tested live, but there is no automated regression test that could catch a future regression in this behavior short of another live run.
+- Third item still open: Alexa session continuation (keep listening after each step) so a multi-step task can be built up turn by turn instead of one long utterance.
+

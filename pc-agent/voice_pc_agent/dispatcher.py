@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+
+import httpx
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -252,6 +254,13 @@ class Dispatcher:
             self.enable_local_model
             and not is_explicit_codex_request
             and not requires_full_agent
+            # A dead local model server otherwise produces a hard failure
+            # with no fallback -- confirmed live: Ollama not running turned
+            # every non-file-related utterance (the majority, once this
+            # flag is on) into a generic, misleading "Check the Pi login"
+            # error from _ask_pi, since nothing upstream of it had any
+            # signal the actual problem was an unreachable local server.
+            and await self._local_model_reachable()
         )
 
         if not self.enable_pi_agent:
@@ -503,6 +512,26 @@ class Dispatcher:
             r"read|list|find|downloads|documents|desktop)\b",
             text,
         ))
+
+    async def _local_model_reachable(self) -> bool:
+        """Best-effort reachability check for the local model's own server.
+
+        Only Ollama is checked here (the only local_model_provider this
+        project actually configures); any other provider is assumed
+        reachable, since pi itself will report a clear failure for those
+        the same way it does for openai-codex. Ollama's default port
+        matches OLLAMA_EMBED_URL in .env.example, not a separate guess.
+        A short timeout keeps this cheap when the server IS up, which is
+        the common case once the owner notices this and leaves it running.
+        """
+        if self.local_model_provider != "ollama":
+            return True
+        try:
+            async with httpx.AsyncClient(timeout=1.5) as client:
+                response = await client.get("http://127.0.0.1:11434/api/tags")
+            return response.status_code == 200
+        except (httpx.HTTPError, OSError):
+            return False
 
     @staticmethod
     def _is_web_search_request(utterance: str) -> bool:
@@ -778,6 +807,17 @@ class Dispatcher:
                 "complete the request -- reading, writing, editing, and running processes are "
                 "all available through the gate tools and will pause for a human's approval "
                 "when needed; proceed normally rather than declining upfront. "
+                "This is a single spoken turn with no follow-up: you cannot ask a clarifying "
+                "question and wait for a reply, and the user only ever hears your final spoken "
+                "answer, never your reasoning. If the request describes or implies any real "
+                "action -- opening something, searching, playing media, navigating, sending a "
+                "message, adjusting a setting -- you MUST actually call a tool to do it before "
+                "responding. Never respond with only a description of what you would do, or a "
+                "question asking which option was meant, when a tool call is possible; that "
+                "wastes the entire turn and looks to the user like nothing happened. If the "
+                "wording is unclear or garbled (common with voice capture dropping words), pick "
+                "the single most reasonable interpretation, act on it with a tool, and briefly "
+                "say what you assumed in your answer. "
                 "IMPORTANT: some gate tools run instantly (reads, searches, memory, notifications) "
                 "and some pause for a human to approve on their phone, which can take up to two "
                 "minutes or fail entirely if they're away from it -- prefer the instant tools "
@@ -937,12 +977,23 @@ class Dispatcher:
             creationflags=creationflags,
         )
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
         except TimeoutError:
             process.kill()
             await process.communicate()
             return "Codex did not finish in time."
         if process.returncode != 0:
+            # The spoken message stays generic on purpose (never read a raw
+            # stack trace aloud), but the real cause -- auth, an unreachable
+            # provider, a bad flag -- was previously discarded entirely,
+            # which is what turned a local Ollama outage into an unrelated-
+            # looking "Check the Pi login" message with no way to tell the
+            # two apart short of manually re-running the exact command.
+            logging.error(
+                "pi exited %s (provider=%s local_mode=%s): %s",
+                process.returncode, selected_provider, local_mode,
+                stderr.decode("utf-8", errors="replace").strip()[:2000],
+            )
             return "Codex is unavailable. Check the Pi login on the computer."
         answer = " ".join(stdout.decode("utf-8", errors="replace").split())
         return answer[:600] if answer else "Codex returned no response."
