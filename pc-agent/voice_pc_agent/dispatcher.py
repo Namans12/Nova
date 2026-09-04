@@ -400,6 +400,24 @@ class Dispatcher:
                 text,
                 flags=re.IGNORECASE,
             )
+        if youtube_play_query is None:
+            # Bare "{query} on youtube", no leading verb at all -- the same
+            # dropped-verb pattern that broke "open chrome and search
+            # YouTube" earlier tonight, confirmed happening again live for
+            # "play Pitbull on YouTube" (Alexa's slot capture handed the
+            # agent "pitbull on YouTube"). Without this, the request still
+            # eventually worked -- Codex correctly called youtube_play
+            # itself -- but only after ~20s through the full agent, which is
+            # long enough that the owner reasonably repeated the request
+            # while the first one was still running. An optional leading
+            # search-verb is still accepted so "search X on youtube" (no
+            # "and play it") also resolves here rather than falling through.
+            youtube_play_query = re.fullmatch(
+                r"(?:please\s+)?(?:search\s+(?:for\s+)?|find\s+|look\s+up\s+)?"
+                r"(.+?)\s+on\s+(?:the\s+)?youtube(?:\.com)?(?:\s+video)?",
+                text,
+                flags=re.IGNORECASE,
+            )
         if youtube_play_query:
             query = " ".join(youtube_play_query.group(1).split()).strip()
             if query:
