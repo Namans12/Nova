@@ -14,7 +14,10 @@
             "do {command}",
             "open {command}",
             "launch {command}",
-            "please open {command}"
+            "please open {command}",
+            "search {command}",
+            "play {command}",
+            "find {command}"
           ]
         },
         {

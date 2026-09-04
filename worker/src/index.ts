@@ -77,6 +77,13 @@ interface AlexaRequestBody {
       name?: string;
       slots?: Record<string, { value?: string }>;
     };
+    // Only present on SessionEndedRequest. "ERROR" carries `error` too --
+    // logging both is the only way to tell "the owner said stop"
+    // (USER_INITIATED), "the reprompt genuinely timed out"
+    // (EXCEEDED_MAX_REPROMPTS), and an actual platform/ASR failure (ERROR)
+    // apart from each other; today's Worker log can't distinguish them.
+    reason?: string;
+    error?: { type?: string; message?: string };
   };
   session?: { application?: { applicationId?: string } };
   context?: {
@@ -277,6 +284,17 @@ async function handleAlexa(request: Request, env: Env, broker: DurableObjectStub
     // request and configure OWNER_PERSON_ID with it, without needing a
     // separate diagnostic endpoint.
     console.log("Alexa request verified", { requestType: type, requestId: parsed.request?.requestId, personId });
+    if (type === "SessionEndedRequest") {
+      // No response is actually played for this request type -- Alexa has
+      // already decided the session is over -- but logging why is the only
+      // way to tell an explicit "stop" apart from a genuine reprompt
+      // timeout or an ASR/platform error that never even reached an intent.
+      console.log("Alexa session ended", {
+        reason: parsed.request?.reason,
+        error: parsed.request?.error,
+      });
+      return alexaResponse("Goodbye.");
+    }
     if (type === "LaunchRequest") return alexaResponse("NOVA is ready. What should I do?", false);
     if (type !== "IntentRequest") return alexaResponse("I did not understand that request.");
 
