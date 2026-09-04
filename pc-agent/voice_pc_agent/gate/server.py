@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+import os
+import shutil
 from pathlib import Path
 
 from fastmcp import Client, FastMCP
@@ -12,6 +14,10 @@ from ..policy import PolicyEngine
 from .middleware import PolicyGateMiddleware, UpstreamSessionSerializer
 
 _PC_AGENT_ROOT = Path(__file__).resolve().parents[2]
+_NODE_EXE = shutil.which("node") or str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe")
+_NPM_MODULE_ROOT = Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules"
+_DESKTOP_COMMANDER_JS = _NPM_MODULE_ROOT / "@wonderwhy-er" / "desktop-commander" / "dist" / "index.js"
+_SEARXNG_JS = _NPM_MODULE_ROOT / "mcp-searxng" / "dist" / "cli.js"
 
 # Desktop Commander's own bin name, installed globally via
 # `npm install -g @wonderwhy-er/desktop-commander` (verified installed and
@@ -34,8 +40,11 @@ def _build_upstream_servers(*, searxng_url: str) -> dict:
     return {
         "mcpServers": {
             "desktop-commander": {
-                "command": "desktop-commander.cmd",
-                "args": [],
+                # Do not launch the npm .cmd shim: it inserts cmd.exe and a
+                # console host on Windows. FastMCP's stdio transport applies
+                # CREATE_NO_WINDOW to this direct Node process.
+                "command": _NODE_EXE,
+                "args": [str(_DESKTOP_COMMANDER_JS)],
             },
             "windows-mcp": {
                 "command": str(_PC_AGENT_ROOT / "windows-mcp-venv" / "Scripts" / "windows-mcp.exe"),
@@ -52,8 +61,9 @@ def _build_upstream_servers(*, searxng_url: str) -> dict:
             # docker-compose.yml) over its JSON API -- SEARXNG_URL is the one
             # env var its own README names, confirmed live, not guessed.
             "searxng": {
-                "command": "mcp-searxng.cmd",
-                "args": [],
+                # Same direct-entrypoint treatment as desktop-commander.
+                "command": _NODE_EXE,
+                "args": [str(_SEARXNG_JS)],
                 "env": {"SEARXNG_URL": searxng_url},
             },
             # duckduckgo-mcp-server, installed into this project's own .venv

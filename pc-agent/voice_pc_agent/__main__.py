@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import websockets
 
@@ -260,7 +262,7 @@ async def run() -> None:
         )
         wakeword_task = asyncio.create_task(pipeline.run())
     else:
-        logging.info("ENABLE_LOCAL_WAKE_WORD is not set; the local mic wake-word channel (task #17) is off")
+        logging.info("Local mic wake-word channel is disabled; Echo commands remain enabled")
 
     trigger_scheduler_task: asyncio.Task | None = None
     trigger_store: TriggerStore | None = None
@@ -358,7 +360,18 @@ async def run() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # The scheduled task runs directly under pythonw.exe so no console can
+    # flash. Keep the same durable diagnostics that the old PowerShell/cmd
+    # wrapper captured, including startup and relay-connect health markers.
+    log_path = os.environ.get(
+        "NOVA_LOG_PATH", str(Path(__file__).resolve().parents[1] / "agent-error.log")
+    )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        filename=log_path,
+        encoding="utf-8",
+    )
     logging.getLogger().addFilter(_SuppressCosmeticNotificationWarnings())
     # This exact "reusing existing session" line is fastmcp's own warning
     # about the trade-off gate/server.py deliberately made on purpose (see

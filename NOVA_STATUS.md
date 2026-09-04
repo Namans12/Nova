@@ -31,8 +31,9 @@ an action; completion must be verified in the PC agent log or audit database.
 
 - `worker`: `npm run typecheck` passes.
 - `worker`: `npx wrangler deploy --dry-run` passes.
-- `pc-agent`: built-in `unittest` suite passes (6 tests), including the
-  audited fast path and safe recipe replay/learning checks.
+- `pc-agent`: built-in `unittest` suite passes (14 tests), including the
+  audited fast path, opaque recipe keys, safe recipe replay/learning, and
+  hybrid prerequisite preparation checks.
 - `pc-agent`: scheduled task `NOVA Voice Agent` is running, the local gate is
   listening on port `8790`, and `health-nova.ps1` reports green.
 - `pc-agent`: after deliberately stopping the live NOVA child, the new
@@ -102,6 +103,30 @@ The latency cycle is implemented and live:
   destructive, approval-requiring, web-answer, or Codex-output plans.
 - The scheduled task was restarted and `health-nova.ps1` is green with gate
   port `8790` and a fresh relay connection.
+- The scheduled-task supervisor uses raw `cmd.exe` redirection and a scoped
+  orphan preflight. Windows may leave descendants briefly after a task stop,
+  but the next start removes only the previous NOVA tree before reconnecting;
+  health checks can read fresh relay timestamps.
+- Chrome launches now select the existing `Default` profile and suppress the
+  first-run profile chooser. Resolution checks literal Windows install paths,
+  registry App Paths, and PATH because Task Scheduler can expose a different
+  environment from an interactive shell. The bounded “open YouTube in Chrome”
+  preparation opens the approved YouTube URL directly; known folders use
+  Explorer's explicit new-window switch so an already-open folder does not
+  mask success.
+- The deterministic command catalog accepts Alexa's slot-only noun phrases
+  (for example `YouTube in chrome`, `downloads folder in file explorer`, and
+  bare `GitHub`) before recipe or model routing. Fixed browser destinations
+  are limited to YouTube, Google, GitHub, Gmail, and ChatGPT; arbitrary URLs
+  remain outside this fast path.
+- Google search phrases such as `search on Google for weather in Noida` now
+  route through the local web-search path for a spoken top-results summary;
+  the model also has a bounded Tier-0 Chrome `/search?q=...` action available
+  when opening the Google results page is explicitly useful. Search queries
+  are never stored in the recipe database.
+- File-management phrases are automatically escalated from local Qwen to the
+  full Codex/gated tool surface. Reads, lists, and searches remain automatic;
+  writes/copies/moves require approval; deletes remain manual-only.
 
 The next measurement is an owner-by-ear test of a model-selected safe action
 followed by the exact repeat, plus `open Chrome`, `open Spotify`, one arbitrary

@@ -19,11 +19,22 @@ if ($workerLine) {
 
 $task = Get-ScheduledTask -TaskName 'NOVA Voice Agent'
 $taskInfo = Get-ScheduledTaskInfo -TaskName 'NOVA Voice Agent'
-$agentProcess = Get-CimInstance Win32_Process | Where-Object {
-    $_.CommandLine -like '*pc-agent\.venv\Scripts\python.exe*' -and
-    $_.CommandLine -like '*-m voice_pc_agent*'
-} | Select-Object -First 1
 $gate = Test-NetConnection -ComputerName '127.0.0.1' -Port 8790 -WarningAction SilentlyContinue
+$agentProcess = $null
+if ($gate.TcpTestSucceeded) {
+    # Query only the process that owns the known NOVA port. A broad WMI
+    # process/CommandLine scan can block for many seconds on Windows while
+    # another process is starting, which made this health check look hung.
+    $owner = Get-NetTCPConnection -LocalPort 8790 -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty OwningProcess
+    if ($owner) {
+        $candidate = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f [int]$owner) -ErrorAction SilentlyContinue
+        if ($candidate -and $candidate.CommandLine -like '*pc-agent\.venv\Scripts\python.exe*' -and
+            $candidate.CommandLine -like '*-m voice_pc_agent*') {
+            $agentProcess = $candidate
+        }
+    }
+}
 $lastConnected = Select-String -LiteralPath (Join-Path $agentDir 'agent-error.log') -Pattern 'Connected to command relay' |
     Select-Object -Last 1
 

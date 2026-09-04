@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from .approvals import ApprovalManager
-from .actions_server import get_time, launch_app, lock, open_folder
+from .actions_server import get_time, google_search, launch_app, list_folder, lock, open_folder
 from .audit import AuditLog
 from .command_recipes import CommandRecipeStore, is_cacheable_recipe
 from .policy import (
@@ -33,7 +36,9 @@ _PI_MAX_TOOL_NAME_LEN = 64
 _LOCAL_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}launch_app",
     f"{NOVA_ACTIONS_PREFIX}open_folder",
+    f"{NOVA_ACTIONS_PREFIX}list_folder",
     f"{NOVA_ACTIONS_PREFIX}get_time",
+    f"{NOVA_ACTIONS_PREFIX}google_search",
     f"{COGMEM_PREFIX}recall",
     f"{COGMEM_PREFIX}remember",
     f"{COGMEM_PREFIX}stats",
@@ -54,12 +59,24 @@ _LOCAL_TOOL_NAMES = frozenset({
 _LOCAL_RUNTIME_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}launch_app",
     f"{NOVA_ACTIONS_PREFIX}open_folder",
+    f"{NOVA_ACTIONS_PREFIX}list_folder",
     f"{NOVA_ACTIONS_PREFIX}get_time",
+    f"{NOVA_ACTIONS_PREFIX}google_search",
     f"{COGMEM_PREFIX}recall",
     f"{COGMEM_PREFIX}remember",
     f"{SEARXNG_PREFIX}searxng_web_search",
     f"{SEARXNG_PREFIX}web_url_read",
+    f"{DUCKDUCKGO_PREFIX}search",
+    f"{DUCKDUCKGO_PREFIX}fetch_content",
 })
+
+_FAST_BROWSER_DESTINATIONS = {
+    "youtube": ("https://www.youtube.com", "YouTube"),
+    "google": ("https://www.google.com", "Google"),
+    "github": ("https://github.com", "GitHub"),
+    "gmail": ("https://mail.google.com", "Gmail"),
+    "chatgpt": ("https://chatgpt.com", "ChatGPT"),
+}
 
 
 def _pi_visible_tool_name(gate_internal_name: str) -> str:
@@ -126,6 +143,20 @@ class DispatchResult:
     # bogus follow-up turn because Spotify kept playing music through the
     # PC's own speakers well after the confirmation ended.
     took_real_action: bool = False
+
+
+@dataclass(frozen=True)
+class _Preparation:
+    """A safe, visible first step for a longer request.
+
+    The action is intentionally limited to the same bounded Tier-0 surface
+    used by fast paths. It is not a speculative browser click, shell command,
+    file operation, or an attempt to guess the rest of the task.
+    """
+
+    action_name: str
+    arguments: dict
+    description: str
 
 
 class Dispatcher:
@@ -207,7 +238,17 @@ class Dispatcher:
         explicit_codex_prompt = self._codex_prompt(utterance)
         is_explicit_codex_request = explicit_codex_prompt is not None
         agent_prompt = explicit_codex_prompt if is_explicit_codex_request else utterance
-        use_local_model = self.enable_local_model and not is_explicit_codex_request
+        # Local Qwen intentionally has no file-writing/process tools. Route
+        # file-management requests to the full Codex tool surface instead of
+        # letting the local model refuse them. The policy gate still applies:
+        # reads/list/search are automatic, writes/copies/moves require
+        # approval, and deletes remain manual-only.
+        requires_full_agent = self._requires_full_agent(agent_prompt)
+        use_local_model = (
+            self.enable_local_model
+            and not is_explicit_codex_request
+            and not requires_full_agent
+        )
 
         if not self.enable_pi_agent:
             if is_explicit_codex_request:
@@ -220,11 +261,19 @@ class Dispatcher:
         # before the action, and all other utterances use the normal agent.
         if not is_explicit_codex_request and self.enable_gate:
             fast = await self._try_fast_action(utterance)
+            # Explicit Chrome/Google searches already have a safe, bounded
+            # destination and should open immediately. Do not make a user
+            # wait for a model merely to navigate Chrome to a query.
             if fast is not None:
                 return fast
             if self.recipe_store is not None and location is None:
                 recipe = await self.recipe_store.lookup(utterance)
                 if recipe is not None:
+                    logging.info(
+                        "Command recipe hit action=%s prior_uses=%s",
+                        recipe.action,
+                        recipe.use_count,
+                    )
                     replay = await self._run_nova_action(
                         utterance, recipe.action, recipe.arguments, category="cached_action",
                     )
@@ -232,6 +281,30 @@ class Dispatcher:
                         await self.recipe_store.touch(recipe.key)
                         return replay
                     await self.recipe_store.delete(recipe.key)
+
+        # For a longer, clearly imperative request, make the one safe first
+        # step visible immediately, then let the model complete the rest.
+        # Example: "open YouTube in Chrome" launches Chrome before Pi starts
+        # its tool discovery/navigates, but Pi still owns the URL/navigation
+        # decision. This gives the user early progress without pretending a
+        # regex can understand the complete request.
+        preparation_result: DispatchResult | None = None
+        if not is_explicit_codex_request and self.enable_gate:
+            preparation = self._preparation_spec(utterance)
+            if preparation is not None:
+                candidate = await self._run_nova_action(
+                    utterance,
+                    preparation.action_name,
+                    preparation.arguments,
+                    category="prepared_action",
+                )
+                if candidate.category == "prepared_action":
+                    preparation_result = candidate
+                    agent_prompt = (
+                        f"A safe prerequisite is already complete: {preparation.description}. "
+                        "Do not repeat that app-launch action. Complete only the remaining part of "
+                        f"the user's request with approved tools. User request: {agent_prompt}"
+                    )
 
         gated = await self._gate("codex_read_only", utterance, f"Ask Codex: {agent_prompt[:120]}")
         if gated is not None:
@@ -272,34 +345,96 @@ class Dispatcher:
         took_real_action = any(
             row.id > watermark and row.action in ONGOING_ACTION_TOOLS for row in after
         )
+        if preparation_result is not None:
+            took_real_action = took_real_action or preparation_result.took_real_action
         if self.recipe_store is not None and not is_explicit_codex_request and location is None:
             await self._learn_recipe(utterance, watermark, after)
-        return DispatchResult(spoken, "codex_read_only", took_real_action=took_real_action)
+        category = "codex_read_only_prepared" if preparation_result is not None else "codex_read_only"
+        return DispatchResult(spoken, category, took_real_action=took_real_action)
 
     @staticmethod
-    def _fast_action_spec(utterance: str) -> tuple[str, str | None] | None:
-        """Return (action, argument) only for deliberately narrow phrases."""
+    def _fast_action_spec(utterance: str) -> tuple[str, dict] | None:
+        """Return a bounded completed action for deliberately narrow phrases.
+
+        Alexa commonly sends only the captured slot text, dropping the
+        spoken sample's leading "open"/"to". Accepting the corresponding
+        noun phrases here avoids sending "YouTube in Chrome" or "Downloads
+        folder in File Explorer" through an LLM merely because Alexa removed
+        that harmless verb.
+        """
         text = re.sub(r"[.!?]+$", "", utterance.strip(), flags=re.IGNORECASE)
         if not text:
             return None
 
+        google_query = re.fullmatch(
+            r"(?:please\s+)?search\s+(?:on\s+(?:google\s+)?(?:chrome|google)\s+)?(?:for\s+)?(.+?)\s+on\s+(?:google\s+)?(?:chrome|google)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if google_query is None:
+            google_query = re.fullmatch(
+                r"(?:please\s+)?(?:can\s+you\s+)?(?:search|google|look\s+up)\s+"
+                r"(?:(?:on|in|using)\s+(?:google\s+)?(?:chrome|google)\s+|(?:google\s+)?(?:chrome|google)\s+)?(?:for\s+)?(.+)",
+                text,
+                flags=re.IGNORECASE,
+            )
+        if google_query:
+            query = " ".join(google_query.group(1).split()).strip()
+            if query and query.casefold() not in {"chrome", "google"}:
+                return "google_search", {"query": query}
+
+        browser_suffix = r"(?:google\s+)?chrome"
+        youtube = r"(?:the\s+)?youtube(?:\.com)?"
+        if re.fullmatch(
+            rf"(?:please\s+)?(?:(?:open|launch|start)\s+)?{youtube}\s+(?:in|on|using)\s+{browser_suffix}",
+            text,
+            flags=re.IGNORECASE,
+        ) or re.fullmatch(
+            rf"(?:please\s+)?{browser_suffix}\s+(?:and|then|to)\s+(?:open\s+)?{youtube}(?:\s+in\s+it)?",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            return "launch_app", {"name": "chrome", "url": "https://www.youtube.com"}
+
+        destination = re.fullmatch(
+            r"(?:please\s+)?(?:(?:open|launch|start)\s+)?(?:the\s+)?"
+            r"(youtube|google|github|gmail|chatgpt)(?:\s+(?:website|site))?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if destination:
+            url, _ = _FAST_BROWSER_DESTINATIONS[destination.group(1).casefold()]
+            return "launch_app", {"name": "chrome", "url": url}
+
         app = re.fullmatch(
-            r"(?:please\s+)?(?:to\s+)?(?:open|launch|start)\s+(?:the\s+)?"
-            r"(chrome|google\s+chrome|spotify|notepad|vs\s+code|visual\s+studio\s+code)",
+            r"(?:please\s+)?(?:(?:to\s+)?(?:open|launch|start)\s+)?(?:the\s+)?"
+            r"(chrome|google\s+chrome|spotify|notepad|vs\s+code|visual\s+studio\s+code|(?:file\s+)?explorer)",
             text,
             flags=re.IGNORECASE,
         )
         if app:
-            return "launch_app", re.sub(r"\s+", " ", app.group(1)).lower()
+            name = re.sub(r"\s+", " ", app.group(1)).lower()
+            return "launch_app", {"name": "explorer" if "explorer" in name else name}
 
         folder = re.fullmatch(
-            r"(?:please\s+)?(?:open|show|go\s+to|navigate\s+to)\s+(?:the\s+)?"
-            r"(downloads|documents|desktop|pictures|music|videos)(?:\s+(?:folder|directory))?",
+            r"(?:please\s+)?(?:(?:open|show|go\s+to|navigate\s+to)\s+)?(?:the\s+)?"
+            r"(downloads|documents|desktop|pictures|music|videos)(?:\s+(?:folder|directory))?"
+            r"(?:\s+(?:in|using)\s+(?:new\s+)?(?:file\s+)?explorer)?",
             text,
             flags=re.IGNORECASE,
         )
         if folder:
-            return "open_folder", folder.group(1).lower()
+            return "open_folder", {"path": folder.group(1).lower()}
+
+        folder_list = re.fullmatch(
+            r"(?:please\s+)?(?:list|show)\s+(?:(?:the|my)\s+)?"
+            r"(?:(?:files?|items?|contents?)\s+(?:in|of)\s+)?(?:(?:the|my)\s+)?"
+            r"(downloads|documents|desktop|pictures|music|videos)(?:\s+(?:folder|directory))?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if folder_list:
+            return "list_folder", {"path": folder_list.group(1).lower()}
 
         if re.fullmatch(
             r"(?:please\s+)?(?:lock(?:\s+the)?\s+(?:computer|pc|laptop|workstation)|"
@@ -307,7 +442,7 @@ class Dispatcher:
             text,
             flags=re.IGNORECASE,
         ):
-            return "lock", None
+            return "lock", {}
 
         if re.fullmatch(
             r"(?:please\s+)?(?:what(?:'s|\s+is)\s+the\s+time|what\s+time\s+is\s+it|"
@@ -315,19 +450,92 @@ class Dispatcher:
             text,
             flags=re.IGNORECASE,
         ):
-            return "get_time", None
+            return "get_time", {}
+        return None
+
+    @staticmethod
+    def _requires_full_agent(utterance: str) -> bool:
+        """Identify requests that need the gated filesystem/process surface.
+
+        This is only a routing hint, not authorization. The downstream model
+        and policy gate still select the exact tool and argument-level tier.
+        """
+        text = utterance.casefold()
+        return bool(re.search(
+            r"\b(?:file|files|folder|folders|directory|directories|path|"
+            r"copy|cop(?:y|ies)|move|rename|delete|remove|trash|create|"
+            r"write|edit|modify|save|read|list|find|search\s+for)\b",
+            text,
+        )) and bool(re.search(
+            r"\b(?:file|files|folder|folders|directory|directories|path|"
+            r"copy|move|rename|delete|remove|create|write|edit|modify|save|"
+            r"read|list|find|downloads|documents|desktop)\b",
+            text,
+        ))
+
+    @staticmethod
+    def _is_web_search_request(utterance: str) -> bool:
+        return bool(re.search(
+            r"\b(?:search|google|look\s+up|find\s+online|look\s+online)\b",
+            utterance,
+            flags=re.IGNORECASE,
+        )) and not bool(re.search(
+            r"\b(?:search|find)\s+(?:a\s+)?(?:file|files|folder|folders|directory|directories)\b",
+            utterance,
+            flags=re.IGNORECASE,
+        ))
+
+    @staticmethod
+    def _preparation_spec(utterance: str) -> _Preparation | None:
+        """Recognize only safe, unambiguous launch prerequisites.
+
+        This is deliberately much narrower than intent understanding. It
+        recognizes a named app/browser in an imperative multi-step request,
+        starts that app, and passes the remainder to the agent. All arbitrary
+        targets and all navigation/clicking stay on the normal tool path.
+        """
+        text = re.sub(r"[.!?]+$", "", utterance.strip())
+        if not text:
+            return None
+
+        verb = r"(?:please\s+)?(?:open|launch|start|go\s+to|navigate\s+to)"
+        browser_suffix = r"(?:google\s+)?chrome"
+        if re.fullmatch(rf"{verb}\s+(?:the\s+)?youtube(?:\.com)?\s+(?:in|on|using)\s+{browser_suffix}", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app",
+                {"name": "chrome", "url": "https://www.youtube.com"},
+                "YouTube is open in Google Chrome",
+            )
+        if re.fullmatch(rf"{verb}\s+.+?\s+(?:in|on|using)\s+{browser_suffix}", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app", {"name": "chrome"}, "Google Chrome is already open",
+            )
+        if re.fullmatch(rf"{verb}\s+{browser_suffix}\s+(?:and|then|to)\s+.+", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app", {"name": "chrome"}, "Google Chrome is already open",
+            )
+
+        explorer_suffix = r"(?:file\s+)?explorer"
+        if re.fullmatch(rf"{verb}\s+.+?\s+(?:in|using)\s+{explorer_suffix}", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app", {"name": "explorer"}, "File Explorer is already open",
+            )
+        if re.fullmatch(rf"{verb}\s+{explorer_suffix}\s+(?:and|then|to)\s+.+", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app", {"name": "explorer"}, "File Explorer is already open",
+            )
+
+        if re.fullmatch(rf"{verb}\s+spotify\s+(?:and|then|to)\s+.+", text, re.IGNORECASE):
+            return _Preparation(
+                f"{NOVA_ACTIONS_PREFIX}launch_app", {"name": "spotify"}, "Spotify is already open",
+            )
         return None
 
     async def _try_fast_action(self, utterance: str) -> DispatchResult | None:
         spec = self._fast_action_spec(utterance)
         if spec is None:
             return None
-        action, argument = spec
-        arguments = (
-            {"name": argument} if action == "launch_app" else
-            {"path": argument} if action == "open_folder" else
-            {}
-        )
+        action, arguments = spec
         return await self._run_nova_action(
             utterance, f"{NOVA_ACTIONS_PREFIX}{action}", arguments,
             category="fast_action", remember=True,
@@ -342,8 +550,19 @@ class Dispatcher:
         category: str,
         remember: bool = False,
     ) -> DispatchResult:
-        if not is_cacheable_recipe(action_name, arguments):
-            return DispatchResult("That action cannot be safely replayed.", "denied")
+        # Recipes are allowed only for their own vetted subset, but a direct
+        # action does not need to be replayable to be safe now. Google
+        # searches and folder listings are intentionally never remembered:
+        # queries/file names can be private and both operations are cheap.
+        if action_name not in {
+            f"{NOVA_ACTIONS_PREFIX}launch_app",
+            f"{NOVA_ACTIONS_PREFIX}open_folder",
+            f"{NOVA_ACTIONS_PREFIX}list_folder",
+            f"{NOVA_ACTIONS_PREFIX}lock",
+            f"{NOVA_ACTIONS_PREFIX}get_time",
+            f"{NOVA_ACTIONS_PREFIX}google_search",
+        }:
+            return DispatchResult("That action is not available from voice.", "denied")
         policy_result = self.policy.evaluate(action_name, arguments=arguments)
         row_id = await self.audit.record(
             utterance=utterance,
@@ -367,23 +586,48 @@ class Dispatcher:
         try:
             action = action_name.removeprefix(NOVA_ACTIONS_PREFIX)
             if action == "launch_app":
-                await asyncio.to_thread(launch_app, arguments["name"])
-                spoken = f"Opened {arguments['name']} .".replace(" .", ".")
+                if "url" in arguments:
+                    await asyncio.to_thread(launch_app, arguments["name"], arguments["url"])
+                else:
+                    await asyncio.to_thread(launch_app, arguments["name"])
+                if arguments.get("url"):
+                    label = next(
+                        (name for url, name in _FAST_BROWSER_DESTINATIONS.values() if url == arguments["url"]),
+                        "the website",
+                    )
+                    spoken = f"Opened {label} in Chrome."
+                else:
+                    spoken = f"Opened {arguments['name']} .".replace(" .", ".")
                 took_real_action = True
             elif action == "open_folder":
                 await asyncio.to_thread(open_folder, arguments["path"])
                 spoken = f"Opened the {arguments['path']} folder."
                 took_real_action = True
+            elif action == "list_folder":
+                data = await asyncio.to_thread(list_folder, arguments["path"])
+                items = [str(item) for item in data["items"]]
+                label = arguments["path"]
+                if not items:
+                    spoken = f"Your {label} folder is empty."
+                else:
+                    listed = ", ".join(items)
+                    suffix = " The rest are not read aloud." if data["truncated"] else ""
+                    spoken = f"Your {label} folder has {data['total']} items. The first {len(items)} are: {listed}.{suffix}"
+                took_real_action = False
             elif action == "lock":
                 await asyncio.to_thread(lock)
                 spoken = "Computer locked."
+                took_real_action = True
+            elif action == "google_search":
+                await asyncio.to_thread(google_search, arguments["query"])
+                spoken = f"Searching Google for {arguments['query']}."
                 took_real_action = True
             else:
                 data = await asyncio.to_thread(get_time)
                 spoken = f"The time is {data['spoken']}."
                 took_real_action = False
             await self.audit.resolve(row_id, "completed")
-            if remember and self.recipe_store is not None:
+            if remember and self.recipe_store is not None and is_cacheable_recipe(action_name, arguments):
                 await self.recipe_store.save(utterance, action_name, arguments)
             return DispatchResult(spoken, category, took_real_action=took_real_action)
         except Exception:
@@ -395,8 +639,12 @@ class Dispatcher:
                 spoken = f"I couldn't open {arguments['name']}."
             elif action == "open_folder":
                 spoken = f"I couldn't open the {arguments['path']} folder."
+            elif action == "list_folder":
+                spoken = f"I couldn't list the {arguments['path']} folder."
             elif action == "lock":
                 spoken = "I couldn't lock the computer."
+            elif action == "google_search":
+                spoken = "I couldn't search Google."
             else:
                 spoken = "I couldn't read the time."
             return DispatchResult(spoken, f"{category}_error")
@@ -416,7 +664,8 @@ class Dispatcher:
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
             if is_cacheable_recipe(row.action, arguments):
-                await self.recipe_store.save(utterance, row.action, arguments)
+                if await self.recipe_store.save(utterance, row.action, arguments):
+                    logging.info("Command recipe learned action=%s", row.action)
                 return
 
     async def _gate(self, action: str, utterance: str, detail: str) -> DispatchResult | None:
@@ -510,6 +759,16 @@ class Dispatcher:
                 "approval-requiring tool when the task genuinely requires taking an action none "
                 "of the above covers (writing a file, running a build, clicking something), not "
                 "just answering a question or opening something by name. "
+                "For a web-search request, actually call a search tool (prefer DuckDuckGo if "
+                "SearXNG is unavailable), use the returned titles/snippets, and summarize the "
+                "top two or three results aloud. If the user explicitly says Google, "
+                "call nova-actions_google_search to open the bounded Google results page as well, but "
+                "do "
+                "not stop at 'I opened it' when a spoken summary was requested. "
+                "For file requests, use windows-mcp_FileSystem with mode=list/search/info/read "
+                "for inspection and mode=copy/move/write only for the requested change. Verify "
+                "the source and destination before changing anything and report the actual paths "
+                "returned by the tool; never substitute PowerShell or an unverified guessed path. "
                 "Never read or reveal secrets, credentials, .env files, or tokens. "
                 "Your answer below is ALREADY read aloud to the user automatically, on whichever "
                 "device they spoke to -- never try to speak or announce it yourself through a "
@@ -617,6 +876,11 @@ class Dispatcher:
         selected_provider = provider if provider is not None else self.pi_provider
         model_args = ["--model", selected_model] if selected_model else []
         provider_args = [] if "/" in selected_model else ["--provider", selected_provider]
+        # Pi is a console application. When NOVA is launched by Task
+        # Scheduler, explicitly suppress its console window on Windows;
+        # otherwise every Codex request can flash a new black window even
+        # though the parent task is hidden.
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         process = await asyncio.create_subprocess_exec(
             pi_executable,
             *provider_args,
@@ -632,6 +896,7 @@ class Dispatcher:
             cwd=self.workspace,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            creationflags=creationflags,
         )
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)

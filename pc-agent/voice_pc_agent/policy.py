@@ -183,7 +183,7 @@ NOVA_ACTIONS_PREFIX = "nova-actions_"  # gate/server.py's _UPSTREAM_SERVERS key 
 # (ASK), which would have turned every "open X" into a phone-tap approval.
 # These three exist specifically so removing the hardcoded dict trades away
 # staleness (a fixed app list that fails on anything new), not speed.
-NOVA_ACTIONS_TOOLS: tuple[str, ...] = ("lock", "launch_app", "open_folder", "get_time")
+NOVA_ACTIONS_TOOLS: tuple[str, ...] = ("lock", "launch_app", "open_folder", "list_folder", "get_time", "google_search")
 
 GATE_UPSTREAM_TOOLS: tuple[str, ...] = (
     tuple(f"{DESKTOP_COMMANDER_PREFIX}{name}" for name in DESKTOP_COMMANDER_TOOLS)
@@ -490,7 +490,9 @@ _TIER_TABLE: dict[str, Tier] = {
     f"{NOVA_ACTIONS_PREFIX}lock": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}launch_app": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}open_folder": Tier.AUTO,
+    f"{NOVA_ACTIONS_PREFIX}list_folder": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}get_time": Tier.AUTO,
+    f"{NOVA_ACTIONS_PREFIX}google_search": Tier.AUTO,
 
     # --- NOVA's own trigger management (triggers_server.py, 6/6 tools) ---
     # Tier 0 across the board -- see NOVA_TRIGGERS_TOOLS's own comment for

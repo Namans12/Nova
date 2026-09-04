@@ -9,6 +9,7 @@ changing policy cannot silently turn an old answer into a new capability.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import sqlite3
@@ -21,6 +22,13 @@ from .policy import NOVA_ACTIONS_PREFIX
 _MAX_KEY_CHARS = 300
 _MAX_ARGUMENT_CHARS = 300
 _KNOWN_FOLDERS = frozenset({"downloads", "documents", "desktop", "pictures", "music", "videos"})
+_SAFE_BROWSER_URLS = frozenset({
+    "https://www.youtube.com",
+    "https://www.google.com",
+    "https://github.com",
+    "https://mail.google.com",
+    "https://chatgpt.com",
+})
 _CACHEABLE_ACTIONS = frozenset({
     f"{NOVA_ACTIONS_PREFIX}launch_app",
     f"{NOVA_ACTIONS_PREFIX}open_folder",
@@ -43,6 +51,20 @@ def normalize_command(utterance: str) -> str:
     return re.sub(r"\s+", " ", text)[:_MAX_KEY_CHARS]
 
 
+def command_key(utterance: str) -> str:
+    """Return an opaque stable key without retaining the spoken text.
+
+    The recipe database only needs exact-repeat matching. A digest gives us
+    that property while ensuring a voice phrase (which may contain a name,
+    path, or accidental secret) is not recoverable from the SQLite primary
+    key during normal inspection.
+    """
+    normalized = normalize_command(utterance)
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def is_cacheable_recipe(action: str, arguments: dict) -> bool:
     """Allow only the narrow action surface and bounded arguments."""
     if action not in _CACHEABLE_ACTIONS or not isinstance(arguments, dict):
@@ -53,7 +75,15 @@ def is_cacheable_recipe(action: str, arguments: dict) -> bool:
         return not arguments
     if action.endswith("_launch_app"):
         name = arguments.get("name")
-        return isinstance(name, str) and bool(name.strip()) and "\n" not in name and "\r" not in name
+        if not (isinstance(name, str) and bool(name.strip()) and "\n" not in name and "\r" not in name):
+            return False
+        extra = set(arguments) - {"name", "url"}
+        if extra:
+            return False
+        url = arguments.get("url")
+        if url is None:
+            return "url" not in arguments
+        return name.strip().casefold() in {"chrome", "google chrome"} and url in _SAFE_BROWSER_URLS
     if action.endswith("_open_folder"):
         path = arguments.get("path")
         return isinstance(path, str) and path.strip().casefold() in _KNOWN_FOLDERS
@@ -81,11 +111,31 @@ class CommandRecipeStore:
                     "key TEXT PRIMARY KEY, action TEXT NOT NULL, arguments TEXT NOT NULL, "
                     "created_at TEXT NOT NULL, last_used_at TEXT NOT NULL, use_count INTEGER NOT NULL DEFAULT 0)"
                 )
+                # 2925c19 stored normalized speech as the key. Upgrade those
+                # rows in place so an existing database gains the privacy
+                # guarantee without losing learned recipes.
+                rows = connection.execute("SELECT key FROM command_recipes").fetchall()
+                for (old_key,) in rows:
+                    if not isinstance(old_key, str) or re.fullmatch(r"[0-9a-f]{64}", old_key):
+                        continue
+                    new_key = command_key(old_key)
+                    if not new_key:
+                        connection.execute("DELETE FROM command_recipes WHERE key = ?", (old_key,))
+                        continue
+                    collision = connection.execute(
+                        "SELECT 1 FROM command_recipes WHERE key = ?", (new_key,)
+                    ).fetchone()
+                    if collision:
+                        connection.execute("DELETE FROM command_recipes WHERE key = ?", (old_key,))
+                    else:
+                        connection.execute(
+                            "UPDATE command_recipes SET key = ? WHERE key = ?", (new_key, old_key)
+                        )
         finally:
             connection.close()
 
     async def lookup(self, utterance: str) -> CommandRecipe | None:
-        key = normalize_command(utterance)
+        key = command_key(utterance)
         if not key:
             return None
         return await asyncio.to_thread(self._lookup_sync, key)
@@ -109,7 +159,7 @@ class CommandRecipeStore:
             connection.close()
 
     async def save(self, utterance: str, action: str, arguments: dict) -> bool:
-        key = normalize_command(utterance)
+        key = command_key(utterance)
         if not key or not is_cacheable_recipe(action, arguments):
             return False
         return await asyncio.to_thread(self._save_sync, key, action, arguments)

@@ -29,6 +29,16 @@ completion. The Cloudflare relay is not the primary bottleneck.
 - A local recipe store now learns successful calls to NOVA's narrow Tier-0
   action tools. Exact future repeats replay the action without starting Pi;
   the replay still re-evaluates policy, and failed/stale recipes are deleted.
+- Multi-step requests can now make a safe prerequisite visible immediately:
+  for example, NOVA launches Chrome for “open YouTube in Chrome”, then gives
+  the remaining navigation to the model with the completed prerequisite in
+  context. The same pattern covers File Explorer and Spotify. It never
+  speculates on clicks, typing, URLs, file operations, or shell commands.
+- Google searches now use the local web-search tools for a spoken top-results
+  summary; the model can also call the bounded Chrome search action when the
+  user explicitly wants the results page opened. File-management requests
+  deliberately bypass local Qwen (which has no file tools) and use Codex only
+  when the gated filesystem surface is required.
 
 ## Recipe-memory boundary
 
@@ -39,6 +49,8 @@ plans. The current recipe database contains only bounded calls to
 `launch_app`, known-folder `open_folder`, `lock`, and `get_time`. Disable it
 with `ENABLE_COMMAND_RECIPES=false`; the local database is
 `RECIPE_DB_PATH` (default `command-recipes.sqlite3`).
+Recipe lookup keys are SHA-256 digests of normalized speech; the spoken phrase
+is not retained as the SQLite primary key.
 
 ## Next measurement
 

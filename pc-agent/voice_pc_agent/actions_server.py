@@ -18,9 +18,13 @@ gate/server.py exactly like every other upstream).
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
+import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote_plus, urlparse, parse_qs
 from uuid import UUID
 
 from fastmcp import FastMCP
@@ -89,6 +93,116 @@ _APP_URI_ALIASES: dict[str, str] = {
     "spotify": "spotify:",
 }
 
+_SAFE_BROWSER_URLS: dict[str, str] = {
+    "https://www.youtube.com": "https://www.youtube.com",
+    "https://youtube.com": "https://www.youtube.com",
+    "https://www.google.com": "https://www.google.com",
+    "https://google.com": "https://www.google.com",
+    "https://github.com": "https://github.com",
+    "https://mail.google.com": "https://mail.google.com",
+    "https://chatgpt.com": "https://chatgpt.com",
+}
+
+
+def _chrome_executable() -> str:
+    """Resolve Chrome without depending on the scheduled task's environment.
+
+    Interactive shells and Task Scheduler can expose different environment
+    blocks. Use literal Windows install locations and the App Paths registry
+    before falling back to environment-derived locations/PATH.
+    """
+    candidates: list[Path] = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path.home() / "AppData/Local/Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    ]
+
+    try:
+        import winreg
+
+        key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+        access = winreg.KEY_READ
+        for view in (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0)):
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, key_path, 0, access | view) as key:
+                        registered, _ = winreg.QueryValueEx(key, None)
+                    if registered:
+                        candidates.append(Path(str(registered).strip().strip('"')))
+                except OSError:
+                    continue
+    except ImportError:
+        pass
+
+    path_candidate = shutil.which("chrome.exe") or shutil.which("chrome")
+    if path_candidate:
+        candidates.append(Path(path_candidate))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        normalized = str(candidate)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        if candidate.is_file():
+            logging.info("Resolved Chrome executable at %s", candidate)
+            return normalized
+    logging.error("Chrome executable not found; checked %s", "; ".join(seen))
+    raise RuntimeError("Google Chrome executable could not be resolved on this PC")
+
+
+def _launch_chrome(url: str | None = None) -> dict:
+    """Open Chrome using the existing Default profile, optionally at YouTube."""
+    command = [
+        _chrome_executable(),
+        "--profile-directory=Default",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if url is not None:
+        candidate = url.strip()
+        normalized_url = _SAFE_BROWSER_URLS.get(candidate.rstrip("/"))
+        if normalized_url is None:
+            parsed = urlparse(candidate)
+            query = parse_qs(parsed.query).get("q", [])
+            if (
+                parsed.scheme == "https"
+                and parsed.netloc == "www.google.com"
+                and parsed.path == "/search"
+                and len(query) == 1
+                and query[0].strip()
+                and len(query[0]) <= 300
+                and not parsed.fragment
+            ):
+                normalized_url = candidate
+            else:
+                raise ValueError("Only approved browser destinations and Google searches are allowed")
+        command.extend(["--new-window", normalized_url])
+    subprocess.Popen(command, close_fds=True)  # noqa: S603 - executable and arguments are fixed/validated above
+    result = {"launched": "chrome", "via": "chrome_executable", "profile": "Default"}
+    if url is not None:
+        result["url"] = normalized_url
+    return result
+
+
+@mcp.tool
+def google_search(query: str) -> dict:
+    """Open a Google search in Chrome without submitting arbitrary forms.
+
+    This is intentionally limited to Google's /search endpoint and a short
+    spoken query. It is a read-only navigation action and does not reuse the
+    generic browser automation tools.
+    """
+    normalized = " ".join(query.split()).strip()
+    if not normalized:
+        raise ValueError("A search query is required")
+    if len(normalized) > 300:
+        raise ValueError("Search query is too long")
+    return _launch_chrome(f"https://www.google.com/search?q={quote_plus(normalized)}")
+
 
 def _find_start_menu_shortcut(name: str) -> Path | None:
     """Case-insensitive substring search over both Start Menu shortcut
@@ -111,7 +225,7 @@ def _find_start_menu_shortcut(name: str) -> Path | None:
 
 
 @mcp.tool
-def launch_app(name: str) -> dict:
+def launch_app(name: str, url: str | None = None) -> dict:
     """Launch a Windows application by name -- e.g. "spotify", "settings",
     "qbittorrent", "chrome", "notepad". Works for any installed app, not a
     fixed list: tries a small URI-alias table (for the few apps with no
@@ -126,6 +240,16 @@ def launch_app(name: str) -> dict:
     normalized = name.strip().lower()
     if not normalized:
         raise ValueError("An application name is required")
+
+    if url is not None and normalized != "chrome":
+        raise ValueError("A URL can only be supplied when launching Chrome")
+    if normalized in {"chrome", "google chrome"}:
+        return _launch_chrome(url)
+    if normalized in {"explorer", "file explorer"}:
+        if url is not None:
+            raise ValueError("A URL cannot be supplied when launching File Explorer")
+        subprocess.Popen(["explorer.exe", "/n,"], close_fds=True)  # noqa: S603 - fixed Windows executable and arguments
+        return {"launched": "explorer", "via": "explorer_executable"}
 
     alias = _APP_URI_ALIASES.get(normalized)
     if alias is not None:
@@ -169,8 +293,45 @@ def open_folder(path: str) -> dict:
     resolved = _known_folder_path(guid) if guid else normalized
     if not os.path.isdir(resolved):
         raise RuntimeError(f"{resolved!r} is not a real, existing folder on this PC")
-    os.startfile(resolved)  # noqa: S606 - resolved via Windows' known-folder API or an existing directory check above
+    # Use Explorer's explicit new-window switch. os.startfile() can silently
+    # reuse an existing Explorer window, making a successful action look like
+    # it did nothing when the requested folder is already open elsewhere.
+    subprocess.Popen(["explorer.exe", "/n,", resolved], close_fds=True)  # noqa: S603 - executable and path are fixed/resolved above
     return {"opened": resolved}
+
+
+@mcp.tool
+def list_folder(path: str, limit: int = 8) -> dict:
+    """List the immediate contents of a folder without changing anything.
+
+    This is deliberately limited to the folder itself, not a recursive disk
+    search. It is the fast, deterministic path for requests such as "list
+    the files in my Downloads folder" and returns a short spoken-safe sample
+    plus the full item count.
+    """
+    normalized = path.strip()
+    if not normalized:
+        raise ValueError("A folder name or path is required")
+    if not 1 <= limit <= 20:
+        raise ValueError("limit must be between 1 and 20")
+
+    guid = _KNOWN_FOLDERS.get(normalized.lower())
+    resolved = _known_folder_path(guid) if guid else normalized
+    folder = Path(resolved)
+    if not folder.is_dir():
+        raise RuntimeError(f"{resolved!r} is not a real, existing folder on this PC")
+
+    try:
+        entries = sorted(folder.iterdir(), key=lambda item: (not item.is_dir(), item.name.casefold()))
+    except OSError as exc:
+        raise RuntimeError(f"Could not list {resolved!r}: {exc}") from exc
+
+    return {
+        "path": str(folder),
+        "total": len(entries),
+        "items": [item.name for item in entries[:limit]],
+        "truncated": len(entries) > limit,
+    }
 
 
 @mcp.tool

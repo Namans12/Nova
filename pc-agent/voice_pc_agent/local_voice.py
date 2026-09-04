@@ -95,6 +95,7 @@ class LocalVoice:
                 "-Text", text, "-OutputPath", str(output),
             ],
             check=False, capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if completed.returncode != 0 or not output.exists():
             raise RuntimeError(f"Windows speech synthesis failed: {completed.stderr.strip()[:200]}")

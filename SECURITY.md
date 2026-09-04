@@ -171,6 +171,18 @@ line, accepted by the owner in exchange for removing the approval flood.
 `Shortcut`'s denylist is a speed bump on the obvious escalation path
 (`win+r` → Run dialog → arbitrary execution), not an exhaustive boundary.
 
+### Safe command recipes
+
+NOVA may remember successful calls to its narrow Tier-0 actions
+(`launch_app`, known-folder `open_folder`, `lock`, and `get_time`) so an exact
+future repeat can skip a fresh LLM/MCP startup. A replay still evaluates the
+current policy, calls the current implementation, and deletes the recipe if
+the action fails. Recipes never include arbitrary shell/process calls,
+approval-requiring plans, web answers, Echo announcements, or Codex output.
+The database stores only bounded action arguments and an opaque SHA-256 digest
+of normalized speech as the lookup key; the spoken phrase is not stored as the
+primary key. Set `ENABLE_COMMAND_RECIPES=false` to disable this optimization.
+
 **Desktop Commander** (26 tools):
 
 * **Tier 0**: `get_config`, `get_file_info`, `get_more_search_results`,

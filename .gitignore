@@ -18,3 +18,11 @@ agent-error.log
 nova-task.log
 pc-agent/echo-login-data.json
 pc-agent/wakeword-models/
+pc-agent/bin/
+pc-agent/obj/
+pc-agent/launcher/
+pc-agent/live_agent_test.log
+pc-agent/supervisor.log
+pc-agent/latest
+codex-triggers-main/
+cogmem-llm-master/

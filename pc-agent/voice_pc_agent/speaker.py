@@ -172,6 +172,7 @@ class MiniSpeaker:
             check=False,
             capture_output=True,
             text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if completed.returncode != 0 or not output.exists():
             raise RuntimeError("Windows speech synthesis failed")
