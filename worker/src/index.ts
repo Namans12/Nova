@@ -281,12 +281,21 @@ async function handleAlexa(request: Request, env: Env, broker: DurableObjectStub
     if (type !== "IntentRequest") return alexaResponse("I did not understand that request.");
 
     const intent = parsed.request?.intent?.name;
-    if (intent === "AMAZON.HelpIntent") return alexaResponse("Say, open NOVA assistant, then tell me to open Chrome.");
+    // Keep the session open through Help/Fallback/an unrecognized intent --
+    // these are ASR hiccups and user confusion mid-task, not an explicit
+    // request to stop. Ending the session on any of them (the previous
+    // behavior) meant one misheard step forced the owner to say "Alexa, ask
+    // NOVA assistant" all over again to continue a multi-step task, which
+    // defeats the entire point of the reprompt loop below. Only an explicit
+    // Cancel/Stop actually ends the session.
+    if (intent === "AMAZON.HelpIntent") {
+      return alexaResponse("Say, open NOVA assistant, then tell me to open Chrome. What should I do?", false);
+    }
     if (intent === "AMAZON.CancelIntent" || intent === "AMAZON.StopIntent") return alexaResponse("Goodbye.");
-    if (intent === "AMAZON.FallbackIntent") return alexaResponse("I did not understand that command.");
+    if (intent === "AMAZON.FallbackIntent") return alexaResponse("I did not understand that command.", false);
 
     if (intent !== "RunCommandIntent" && intent !== "CodexIntent") {
-      return alexaResponse("I did not understand that command.");
+      return alexaResponse("I did not understand that command.", false);
     }
     // Voice ID gating: only applies to intents that can actually reach the
     // PC (RunCommandIntent/CodexIntent), never to the inert built-ins above
@@ -305,7 +314,7 @@ async function handleAlexa(request: Request, env: Env, broker: DurableObjectStub
     }
 
     const slotValue = parsed.request?.intent?.slots?.command?.value?.trim();
-    if (!slotValue) return alexaResponse("Tell me what to do, for example, open Chrome.");
+    if (!slotValue) return alexaResponse("Tell me what to do, for example, open Chrome.", false);
     const utterance = intent === "CodexIntent" ? `Codex ${slotValue}` : slotValue;
     const location = needsWeatherLocation(utterance)
       ? await getAlexaPostalLocation(parsed.context?.System)
