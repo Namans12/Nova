@@ -12,3 +12,4 @@ pysilero-vad>=3.4,<4
 python-dotenv>=1.0,<2
 sounddevice>=0.5,<1
 websockets>=14,<16
+yt-dlp>=2026.8,<2027

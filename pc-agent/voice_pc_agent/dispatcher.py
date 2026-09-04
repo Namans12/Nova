@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .approvals import ApprovalManager
-from .actions_server import get_time, google_search, launch_app, list_folder, lock, open_folder
+from .actions_server import (
+    get_time, google_search, launch_app, list_folder, lock, open_folder, youtube_play,
+)
 from .audit import AuditLog
 from .command_recipes import CommandRecipeStore, is_cacheable_recipe
 from .policy import (
@@ -39,6 +41,7 @@ _LOCAL_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}list_folder",
     f"{NOVA_ACTIONS_PREFIX}get_time",
     f"{NOVA_ACTIONS_PREFIX}google_search",
+    f"{NOVA_ACTIONS_PREFIX}youtube_play",
     f"{COGMEM_PREFIX}recall",
     f"{COGMEM_PREFIX}remember",
     f"{COGMEM_PREFIX}stats",
@@ -62,6 +65,7 @@ _LOCAL_RUNTIME_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}list_folder",
     f"{NOVA_ACTIONS_PREFIX}get_time",
     f"{NOVA_ACTIONS_PREFIX}google_search",
+    f"{NOVA_ACTIONS_PREFIX}youtube_play",
     f"{COGMEM_PREFIX}recall",
     f"{COGMEM_PREFIX}remember",
     f"{SEARXNG_PREFIX}searxng_web_search",
@@ -366,6 +370,32 @@ class Dispatcher:
         if not text:
             return None
 
+        # Checked before google_query below: "search for X on youtube and
+        # play it" would otherwise be swallowed whole by google_query's
+        # second, unanchored alternative (its trailing (.+) has no required
+        # suffix, so it greedily captures "X on youtube and play it" as a
+        # literal Google query -- confirmed live, not hypothetical).
+        youtube_play_query = re.fullmatch(
+            r"(?:please\s+)?(?:can\s+you\s+)?play\s+(.+?)\s+(?:on|in)\s+(?:the\s+)?"
+            r"(?:the\s+)?youtube(?:\.com)?(?:\s+video)?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if youtube_play_query is None:
+            youtube_play_query = re.fullmatch(
+                r"(?:please\s+)?(?:can\s+you\s+)?(?:search|find|look\s+up)\s+"
+                r"(?:(?:on\s+)?(?:the\s+)?youtube\s+for\s+|for\s+)?"
+                r"(.+?)"
+                r"(?:\s+on\s+(?:the\s+)?youtube(?:\.com)?)?"
+                r"\s+and\s+play\s+it",
+                text,
+                flags=re.IGNORECASE,
+            )
+        if youtube_play_query:
+            query = " ".join(youtube_play_query.group(1).split()).strip()
+            if query:
+                return "youtube_play", {"query": query}
+
         google_query = re.fullmatch(
             r"(?:please\s+)?search\s+(?:on\s+(?:google\s+)?(?:chrome|google)\s+)?(?:for\s+)?(.+?)\s+on\s+(?:google\s+)?(?:chrome|google)",
             text,
@@ -562,6 +592,7 @@ class Dispatcher:
             f"{NOVA_ACTIONS_PREFIX}lock",
             f"{NOVA_ACTIONS_PREFIX}get_time",
             f"{NOVA_ACTIONS_PREFIX}google_search",
+            f"{NOVA_ACTIONS_PREFIX}youtube_play",
         }:
             return DispatchResult("That action is not available from voice.", "denied")
         policy_result = self.policy.evaluate(action_name, arguments=arguments)
@@ -623,6 +654,10 @@ class Dispatcher:
                 await asyncio.to_thread(google_search, arguments["query"])
                 spoken = f"Searching Google for {arguments['query']}."
                 took_real_action = True
+            elif action == "youtube_play":
+                data = await asyncio.to_thread(youtube_play, arguments["query"])
+                spoken = f"Playing {data['title']} on YouTube." if data.get("title") else f"Playing {arguments['query']} on YouTube."
+                took_real_action = True
             else:
                 data = await asyncio.to_thread(get_time)
                 spoken = f"The time is {data['spoken']}."
@@ -646,6 +681,8 @@ class Dispatcher:
                 spoken = "I couldn't lock the computer."
             elif action == "google_search":
                 spoken = "I couldn't search Google."
+            elif action == "youtube_play":
+                spoken = f"I couldn't find {arguments['query']} on YouTube."
             else:
                 spoken = "I couldn't read the time."
             return DispatchResult(spoken, f"{category}_error")

@@ -183,7 +183,9 @@ NOVA_ACTIONS_PREFIX = "nova-actions_"  # gate/server.py's _UPSTREAM_SERVERS key 
 # (ASK), which would have turned every "open X" into a phone-tap approval.
 # These three exist specifically so removing the hardcoded dict trades away
 # staleness (a fixed app list that fails on anything new), not speed.
-NOVA_ACTIONS_TOOLS: tuple[str, ...] = ("lock", "launch_app", "open_folder", "list_folder", "get_time", "google_search")
+NOVA_ACTIONS_TOOLS: tuple[str, ...] = (
+    "lock", "launch_app", "open_folder", "list_folder", "get_time", "google_search", "youtube_play",
+)
 
 GATE_UPSTREAM_TOOLS: tuple[str, ...] = (
     tuple(f"{DESKTOP_COMMANDER_PREFIX}{name}" for name in DESKTOP_COMMANDER_TOOLS)
@@ -212,6 +214,7 @@ ONGOING_ACTION_TOOLS: frozenset[str] = frozenset({
     f"{WINDOWS_MCP_PREFIX}App",
     f"{NOVA_ACTIONS_PREFIX}launch_app",
     f"{NOVA_ACTIONS_PREFIX}lock",
+    f"{NOVA_ACTIONS_PREFIX}youtube_play",
 })
 
 # --- Argument-aware rules (the "gate the moment of consequence" layer) ---
@@ -481,18 +484,22 @@ _TIER_TABLE: dict[str, Tier] = {
     f"{ECHO_PREFIX}speak": Tier.AUTO,
     f"{ECHO_PREFIX}announce": Tier.AUTO,
 
-    # --- NOVA's own actions server (actions_server.py, 3/3 tools) ---
+    # --- NOVA's own actions server (actions_server.py, 7/7 tools) ---
     # Tier 0, deliberately: each is single-purpose and exactly as safe as
     # dispatcher.py's old hardcoded fast paths were -- lock/get_time have no
     # side effect worth gating; launch_app only ever starts a named
     # application (never an arbitrary command line), the same risk class as
-    # the old _open_app allowlist, just no longer limited to one.
+    # the old _open_app allowlist, just no longer limited to one. youtube_play
+    # resolves a video id itself (yt-dlp search) and navigates straight to
+    # its watch page -- a known, validated destination shape, not a generic
+    # browser click, so it stays in the same tier as google_search.
     f"{NOVA_ACTIONS_PREFIX}lock": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}launch_app": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}open_folder": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}list_folder": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}get_time": Tier.AUTO,
     f"{NOVA_ACTIONS_PREFIX}google_search": Tier.AUTO,
+    f"{NOVA_ACTIONS_PREFIX}youtube_play": Tier.AUTO,
 
     # --- NOVA's own trigger management (triggers_server.py, 6/6 tools) ---
     # Tier 0 across the board -- see NOVA_TRIGGERS_TOOLS's own comment for

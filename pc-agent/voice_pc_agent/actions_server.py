@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime
@@ -27,6 +28,7 @@ from pathlib import Path
 from urllib.parse import quote_plus, urlparse, parse_qs
 from uuid import UUID
 
+import yt_dlp
 from fastmcp import FastMCP
 
 mcp = FastMCP("nova-actions")
@@ -168,6 +170,7 @@ def _launch_chrome(url: str | None = None) -> dict:
         if normalized_url is None:
             parsed = urlparse(candidate)
             query = parse_qs(parsed.query).get("q", [])
+            video_id = parse_qs(parsed.query).get("v", [])
             if (
                 parsed.scheme == "https"
                 and parsed.netloc == "www.google.com"
@@ -178,8 +181,18 @@ def _launch_chrome(url: str | None = None) -> dict:
                 and not parsed.fragment
             ):
                 normalized_url = candidate
+            elif (
+                parsed.scheme == "https"
+                and parsed.netloc == "www.youtube.com"
+                and parsed.path == "/watch"
+                and set(parse_qs(parsed.query)) == {"v"}
+                and len(video_id) == 1
+                and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id[0])
+                and not parsed.fragment
+            ):
+                normalized_url = candidate
             else:
-                raise ValueError("Only approved browser destinations and Google searches are allowed")
+                raise ValueError("Only approved browser destinations, Google searches, and resolved YouTube videos are allowed")
         command.extend(["--new-window", normalized_url])
     subprocess.Popen(command, close_fds=True)  # noqa: S603 - executable and arguments are fixed/validated above
     result = {"launched": "chrome", "via": "chrome_executable", "profile": "Default"}
@@ -202,6 +215,54 @@ def google_search(query: str) -> dict:
     if len(normalized) > 300:
         raise ValueError("Search query is too long")
     return _launch_chrome(f"https://www.google.com/search?q={quote_plus(normalized)}")
+
+
+def _resolve_youtube_top_result(query: str) -> tuple[str, str]:
+    """Resolve a search query to a single video id, without clicking anything.
+
+    Uses yt-dlp's own `ytsearchN:` metadata-only search (extract_flat, no
+    download) rather than YouTube's Data API: it needs no API key/quota to
+    provision, and yt-dlp is actively maintained specifically to track
+    YouTube's page/endpoint changes, which matters more here than a from-
+    scratch scraper this project would otherwise have to keep patching.
+    """
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+    entries = (info or {}).get("entries") or []
+    if not entries:
+        raise RuntimeError(f"No YouTube results found for {query!r}")
+    video_id = entries[0].get("id")
+    if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise RuntimeError("YouTube search returned an unexpected result")
+    title = entries[0].get("title")
+    return video_id, title if isinstance(title, str) else ""
+
+
+@mcp.tool
+def youtube_play(query: str) -> dict:
+    """Search YouTube for `query` and open its top result directly in Chrome.
+
+    Resolves the video id first (via yt-dlp's search, no page rendering or
+    on-screen clicking involved) and navigates straight to its watch page --
+    the same "known, validated destination" shape as google_search, not a
+    generic browser-automation click on a search-results page.
+    """
+    normalized = " ".join(query.split()).strip()
+    if not normalized:
+        raise ValueError("A search query is required")
+    if len(normalized) > 300:
+        raise ValueError("Search query is too long")
+    video_id, title = _resolve_youtube_top_result(normalized)
+    result = _launch_chrome(f"https://www.youtube.com/watch?v={video_id}")
+    result["title"] = title
+    return result
 
 
 def _find_start_menu_shortcut(name: str) -> Path | None:

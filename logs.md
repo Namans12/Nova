@@ -735,3 +735,27 @@ My first real-gate test asserted on the tool's RETURN VALUE, but fastmcp *raises
 - **Click-to-send is not covered.** `press_enter` catches Enter-to-send only; an on-screen Send button is an ordinary click, now Tier 0. Knowingly accepted.
 - `Shortcut`'s escalation denylist (`win+r`, `win+x`, `ctrl+shift+enter`) is a speed bump, not a boundary.
 
+---
+
+## 2026-09-04 22:53 — Real failing command diagnosed and fixed; deterministic YouTube search-and-play added
+**Author:** Claude (session continuation)
+**Task:** none — ad hoc, owner-reported failure plus a requested follow-on feature
+**Changed:**
+- `dispatcher.py` -- widened the chrome-then-youtube fast-action regex to accept "search"/"go to"/"find" as the connector, not just "open"; added a new `youtube_play` fast-action matcher (checked before `google_query`, since that regex's unanchored `(.+)` alternative would otherwise swallow "search for X on youtube and play it" whole as a literal Google query); wired `youtube_play` into `_run_nova_action`'s allowed set, its success/error speech branches, and both local-model tool allowlists.
+- `actions_server.py` -- new `youtube_play(query)` tool: resolves the query to a video id via `yt-dlp`'s metadata-only `ytsearch1:` search (no page rendering, no clicking), then reuses `_launch_chrome()`; `_launch_chrome`'s URL allowlist extended with a validated YouTube-watch-URL shape (`https://www.youtube.com/watch?v=<11-char-id>` only, one query param, no fragment) alongside the existing safe-destination list and Google-search shape.
+- `policy.py` -- `youtube_play` added to `NOVA_ACTIONS_TOOLS`, `ONGOING_ACTION_TOOLS` (it leaves a video playing, same reasoning as `launch_app`), and the Tier table at `Tier.AUTO` (same risk class as `google_search`: a validated destination, not a generic click).
+- `requirements.txt` -- added `yt-dlp>=2026.8,<2027`.
+
+**Why:** The owner said "open chrome and search Youtube" over Alexa and nothing happened. The audit log proved the request DID arrive and dispatch (`category=codex_read_only`, 18.4s) but the full Codex agent called **zero** gate tools in that time -- it just talked instead of acting. Root cause: Alexa's slot capture dropped the spoken "open", handing the agent `"chrome and search YouTube"`, and the fast-action regex only recognized "open"/"then"/"to" as the chrome-to-youtube connector, not "search" -- so the request fell through to the slow, apparently-unreliable general agent path instead of the instant deterministic one. Separately, the owner asked for a real multi-step flow ("search a song on YouTube and play it") and agreed to three follow-on items; this entry covers the first: a dedicated fast action instead of asking the general agent to screenshot the page, find the search bar, click it, type, and click a thumbnail.
+**Verified:**
+- Reproduced the exact original failure with a standalone regex check against `"chrome and search YouTube"` before touching code: neither existing alternative matched.
+- After the fix: `Dispatcher._fast_action_spec()` checked directly against the real phrase plus 10 cases (regressions: `google_search`, bare `open chrome`, `lock the computer`; new: 7 youtube-play phrasings) -- all correct, no regressions.
+- `yt-dlp` search verified standalone against a real query (`ytsearch1:shape of you ed sheeran` -> correct video id and title).
+- Restarted the real running NOVA process (it was running via `NovaLauncher.exe` directly, not the registered Scheduled Task -- `nova-task.xml` still points at the older `start-nova.ps1`, not the launcher; noted as a follow-up, not fixed here) and confirmed the gate rebound on port 8790.
+- Live, end-to-end against the real running gate: `dispatcher.handle("chrome and search YouTube")` -> `category=fast_action`, `took_real_action=True`, actually opened Chrome to YouTube. `dispatcher.handle("search for shape of you on youtube and play it")` -> `category=fast_action`, actually opened Chrome and started playing "Ed Sheeran - Shape of You (Official Music Video)". Both real side effects on the owner's PC, disclosed to them at the time.
+- Owner independently confirmed the chrome-and-youtube fix works for real via their own Echo after the restart.
+**Open issues / follow-ups:**
+- Two more items the owner asked for, not yet done: (1) harden the general Codex-agent path so it reliably attempts a tool call instead of just talking when a request clearly implies action -- the same failure mode that caused today's bug, just not yet fixed at the source; (2) enable Alexa session continuation (keep listening after each step, reprompt) so a multi-step task can be built up turn by turn instead of one long utterance.
+- `nova-task.xml`'s registered Scheduled Task still launches `start-nova.ps1` directly, not `NovaLauncher.exe` -- the currently-running instance was started by hand, not through the self-healing path built earlier this session. Reboot behavior is therefore untested against the newer launcher.
+- `youtube_play` picks yt-dlp's single top search result with no ranking/filtering beyond what YouTube's own search returns -- ambiguous queries ("play some music") will play whatever that happens to be, not a curated choice.
+
