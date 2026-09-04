@@ -390,7 +390,8 @@ class Dispatcher:
             text,
             flags=re.IGNORECASE,
         ) or re.fullmatch(
-            rf"(?:please\s+)?{browser_suffix}\s+(?:and|then|to)\s+(?:open\s+)?{youtube}(?:\s+in\s+it)?",
+            rf"(?:please\s+)?(?:(?:open|launch|start)\s+)?{browser_suffix}\s+(?:and|then|to)\s+"
+            rf"(?:open\s+|search\s+(?:for\s+)?|go\s+to\s+|find\s+)?{youtube}(?:\s+in\s+it)?",
             text,
             flags=re.IGNORECASE,
         ):
