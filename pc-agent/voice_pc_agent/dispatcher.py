@@ -20,6 +20,8 @@ from .actions_server import (
 from .audit import AuditLog
 from .command_recipes import CommandRecipeStore, is_cacheable_recipe
 from .config import RUN_LIMIT_SEC
+from .memory import UNAVAILABLE, Memory
+from .memory_phrases import parse
 from .policy import (
     COGMEM_PREFIX,
     DUCKDUCKGO_PREFIX,
@@ -28,6 +30,7 @@ from .policy import (
     GATE_UPSTREAM_TOOLS,
     NOVA_ACTIONS_PREFIX,
     ONGOING_ACTION_TOOLS,
+    OWNER_ONLY_TOOLS,
     Decision,
     PolicyEngine,
     SEARXNG_PREFIX,
@@ -36,6 +39,7 @@ from .policy import (
 )
 from .process_tree import kill_tree
 from .run_control import current_run
+from .steps import Step, describe
 
 _PI_MAX_TOOL_NAME_LEN = 64
 _READ_ONLY_RUN_LIMIT_SEC = 75.0  # with the gate off, Pi can only read files
@@ -57,7 +61,6 @@ _LOCAL_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}google_search",
     f"{NOVA_ACTIONS_PREFIX}youtube_play",
     f"{COGMEM_PREFIX}recall",
-    f"{COGMEM_PREFIX}remember",
     f"{COGMEM_PREFIX}stats",
     f"{COGMEM_PREFIX}read_graph",
     f"{SEARXNG_PREFIX}searxng_web_search",
@@ -81,7 +84,6 @@ _LOCAL_RUNTIME_TOOL_NAMES = frozenset({
     f"{NOVA_ACTIONS_PREFIX}google_search",
     f"{NOVA_ACTIONS_PREFIX}youtube_play",
     f"{COGMEM_PREFIX}recall",
-    f"{COGMEM_PREFIX}remember",
     f"{SEARXNG_PREFIX}searxng_web_search",
     f"{SEARXNG_PREFIX}web_url_read",
     f"{DUCKDUCKGO_PREFIX}search",
@@ -242,6 +244,9 @@ class Dispatcher:
         self.enable_codex_echo_tools = enable_codex_echo_tools
         self.recipe_store = recipe_store
         self.dry_run = dry_run
+        # Set once the gate is up, because every memory call goes through it.
+        self.memory: Memory | None = None
+        self._last_task: tuple[str, list[Step]] | None = None  # for "remember how you did that"
 
     def skips_queue(self, utterance: str) -> bool:
         """Telling the time and locking the PC never wait behind another
@@ -256,6 +261,21 @@ class Dispatcher:
         utterance: str,
         history: list[dict] | None = None,
         location: dict[str, str] | None = None,
+    ) -> DispatchResult:
+        last_task, run = self._last_task, current_run.get()
+        from_owner = run is not None and run.from_owner
+        if from_owner:
+            self._last_task = None  # unless this one finishes
+        result = await self._handle(utterance, history=history, location=location, last_task=last_task)
+        if from_owner and result.category == "memory":
+            self._last_task = last_task
+        elif from_owner:
+            self._last_task = (self._codex_prompt(utterance) or utterance.strip(), list(run.steps))
+        return result
+
+    async def _handle(
+        self, utterance: str, *, history: list[dict] | None, location: dict[str, str] | None,
+        last_task: tuple[str, list[Step]] | None,
     ) -> DispatchResult:
         # An utterance with an explicit "(ask) codex (to) ..." prefix is
         # unwrapped to its request text; anything else -- literally every
@@ -290,6 +310,20 @@ class Dispatcher:
             if is_explicit_codex_request:
                 return DispatchResult("Codex requests are disabled on this computer.", "codex_disabled")
             return DispatchResult("That command is not in the approved voice allowlist.", "rejected")
+
+        # Before the instant commands: "what do you remember about the song on
+        # YouTube" would otherwise start playing it. Triggers don't count as
+        # the owner, because the model can create them.
+        run = current_run.get()
+        from_owner = run is None or run.from_owner
+        memory_request = parse(agent_prompt) if from_owner else None
+        if memory_request is not None and self.memory is not None:
+            answer = await self.memory.carry_out(memory_request, last_task)
+            if answer is not None:
+                return DispatchResult(answer, "memory")
+        elif memory_request is not None and memory_request.action not in {"ask", "unclear"}:
+            return DispatchResult(UNAVAILABLE, "memory")
+        asked_for = agent_prompt
 
         # Keep the latency-sensitive, low-risk desktop intents off the fresh
         # Pi/MCP startup path. This is an optimization only for exact,
@@ -347,6 +381,8 @@ class Dispatcher:
         gated = await self._gate("codex_read_only", utterance, f"Ask Codex: {agent_prompt[:120]}")
         if gated is not None:
             return gated
+        background = await self.memory.background(asked_for) if self.memory is not None else ""
+        extra = {"background": background} if background else {}
         # Snapshot the latest audit row id before asking Codex so we can
         # tell afterward whether it actually invoked a real upstream gate
         # tool (PolicyGateMiddleware logs every one to this SAME AuditLog
@@ -362,6 +398,7 @@ class Dispatcher:
                 provider=self.local_model_provider if use_local_model else self.pi_provider,
                 model=self.local_model if use_local_model else self.pi_model,
                 local_mode=use_local_model,
+                **extra,
             )
         else:
             # Keep the old call shape when no location is available so local
@@ -372,6 +409,7 @@ class Dispatcher:
                 provider=self.local_model_provider if use_local_model else self.pi_provider,
                 model=self.local_model if use_local_model else self.pi_model,
                 local_mode=use_local_model,
+                **extra,
             )
         after = await self.audit.recent(limit=20)
         # ONGOING_ACTION_TOOLS, not the full GATE_UPSTREAM_TOOLS -- a plain
@@ -388,6 +426,8 @@ class Dispatcher:
             took_real_action = took_real_action or preparation_result.took_real_action
         if self.recipe_store is not None and not is_explicit_codex_request and location is None:
             await self._learn_recipe(utterance, watermark, after)
+        if self.memory is not None and run is not None and from_owner:
+            await self.memory.note_done(asked_for, run.steps)
         category = "codex_read_only_prepared" if preparation_result is not None else "codex_read_only"
         return DispatchResult(spoken, category, took_real_action=took_real_action)
 
@@ -745,6 +785,9 @@ class Dispatcher:
                 spoken = f"The time is {data['spoken']}."
                 took_real_action = False
             await self.audit.resolve(row_id, "completed")
+            step = describe(action_name, arguments)
+            if run is not None and step is not None:
+                run.steps.append(step)
             if remember and self.recipe_store is not None and is_cacheable_recipe(action_name, arguments):
                 await self.recipe_store.save(utterance, action_name, arguments)
             return DispatchResult(spoken, category, took_real_action=took_real_action)
@@ -832,6 +875,7 @@ class Dispatcher:
         provider: str | None = None,
         model: str | None = None,
         local_mode: bool = False,
+        background: str = "",
     ) -> str:
         if self.enable_gate:
             # Real device control (task #11): none of Pi's own built-in tools
@@ -851,6 +895,7 @@ class Dispatcher:
                     name for name in offered
                     if name in _LOCAL_TOOL_NAMES and name in _LOCAL_RUNTIME_TOOL_NAMES
                 )
+            offered = tuple(name for name in offered if name not in OWNER_ONLY_TOOLS)
             if not self.enable_codex_echo_tools:
                 offered = tuple(name for name in offered if not name.startswith(ECHO_PREFIX))
             gate_tools = ",".join(_pi_visible_tool_name(name) for name in offered)
@@ -900,6 +945,8 @@ class Dispatcher:
                 "the source and destination before changing anything and report the actual paths "
                 "returned by the tool; never substitute PowerShell or an unverified guessed path. "
                 "Never read or reveal secrets, credentials, .env files, or tokens. "
+                "You can search NOVA's notes but not add to them. If the user also asks you to remember "
+                "something, tell them to say 'remember that ...' as a request of its own. "
                 "Your answer below is ALREADY read aloud to the user automatically, on whichever "
                 "device they spoke to -- never try to speak or announce it yourself through a "
                 "tool, or they hear the same thing twice on two devices. "
@@ -946,7 +993,7 @@ class Dispatcher:
         # reconnects/restarts. --no-session already means Pi starts each
         # call with a blank slate; this is what gives Codex short-term
         # continuity instead, without needing Pi's own session state at all.
-        prompt = policy + request
+        prompt = policy + request + background
         if location:
             country = location.get("countryCode", "").strip()
             postal = location.get("postalCode", "").strip()

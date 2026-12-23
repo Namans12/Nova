@@ -264,7 +264,7 @@ allowlist widens to include every gate tool (still never Pi's own raw
 `bash`/`write`/`edit` — see `dispatcher.py`'s `_ask_pi()` for exactly which
 flags this changes). Every tool across all eight upstreams is pre-classified
 into tiers in `policy.py` — reads, screenshots, clipboard, notifications,
-memory reads/writes, web searches, Echo speech, locking/launching an app by
+memory searches, web searches, Echo speech, locking/launching an app by
 name, checking the time, and trigger management all auto-run; UI input
 (clicks, keystrokes, app launches via the generic tools), DC writes/process
 launches, and memory decay need approval; and DC's `force_terminate`/`kill_process`/
@@ -296,6 +296,33 @@ to underscores, 64-char truncation with a hash suffix on the one tool name
 long enough to hit it) — `dispatcher.py`'s `_pi_visible_tool_name()`
 reimplements that exactly, so the `--tools` allowlist Pi is given always
 matches what Pi will actually call.
+
+### Memory
+
+With the gate on, say:
+
+- "remember that my car is on level 3"
+- "what do you remember about my car", or just "what do you remember"
+- "forget that my car is on level 3"
+- "remember how you did that", right after NOVA did something in several steps.
+  Next time you ask for something similar, the model gets those steps as a hint.
+  Clicks are only included if `SCREEN_CHECK` is `log` or `on`, because otherwise
+  NOVA doesn't know what it clicked.
+
+Through Alexa, start with "to": "ask nova assistant to remember that ...", "ask
+nova assistant to tell me what you remember about ...". The skill passes nothing
+on that starts with "what".
+
+Notes are kept on this PC. Passwords, codes and card numbers are refused when
+NOVA recognises them. Only you can save or forget notes: the model can only
+search them. With Ollama running, notes are found by meaning, otherwise by
+words.
+
+`ENABLE_AUTO_MEMORY=true` also gives the model up to five matching notes with
+each request, and keeps a short note of what NOVA did for 90 days. Notes that
+match a request are sent to whichever model answers it, including Codex. First
+run `.venv\Scripts\python -m voice_pc_agent.memory_check` in `pc-agent`, which
+measures `MEMORY_MIN_SIMILARITY` for your PC.
 
 **Persistent memory (task #5)** also has a second half beyond cogmem: the
 Cloudflare Worker's Durable Object SQLite storage (provisioned since the

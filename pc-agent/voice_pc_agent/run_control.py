@@ -4,6 +4,8 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from .steps import Step
+
 
 @dataclass(eq=False)
 class Run:
@@ -13,11 +15,19 @@ class Run:
     # Apps and programs this command launched, in words fit to speak. Stop
     # does not close them, so it names them instead.
     started: list[str] = field(default_factory=list)
+    # False for triggers: the model can create those, so what they say is not
+    # the owner speaking.
+    from_owner: bool = True
+    steps: list[Step] = field(default_factory=list)  # what it has changed so far
 
     def note_started(self, label: str | None) -> None:
         if label and label not in self.started:
             self.started.append(label)
 
+
+# True while NOVA itself, not the model, is calling a memory tool. Model calls
+# arrive over HTTP in tasks of their own, so they can never see it set.
+asking_itself: ContextVar[bool] = ContextVar("nova_asking_itself", default=False)
 
 # The command the current task is working on. Only reaches code running inside
 # that task: gate calls arrive over HTTP in tasks of their own, so the gate

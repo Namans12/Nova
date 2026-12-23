@@ -98,6 +98,7 @@ class Finding:
     app: str
     risk: str | None  # why to ask, or None
     key: tuple | None  # equal keys mean the same control; None means it could not be read
+    control: str = ""  # `place` without the reason, or empty if the control has no name
 
 
 def _clean(text: object, limit: int = _MAX_NAME) -> str:
@@ -218,7 +219,10 @@ def judge(spot: Spot | None) -> Finding:
         what = "somewhere"
     # Numbers and symbols in a title change by themselves: "(3) WhatsApp", "*notes".
     around = tuple(tuple(_words(text)) for text in (spot.window, *spot.titles, *named))
-    return Finding(_clean(label), f"{what} in {place}", app, risk, (last.kind, label, spot.window_id, around, app, risk))
+    return Finding(
+        _clean(label), f"{what} in {place}", app, risk, (last.kind, label, spot.window_id, around, app, risk),
+        "" if _blank(label) else f'{what} in "{window}"',
+    )
 
 
 def _as_int(value: object) -> int | None:

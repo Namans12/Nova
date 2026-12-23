@@ -78,6 +78,8 @@ class Settings:
     stop_hotkey: str
     dry_run: bool
     screen_check: str
+    enable_auto_memory: bool
+    memory_min_similarity: float
     searxng_url: str
     enable_local_wake_word: bool
     wakeword_model_path: str
@@ -134,6 +136,11 @@ class Settings:
         if ntfy_topic and len(approval_token) < 16:
             raise ValueError("APPROVAL_TOKEN is required (and must be a real secret) when NTFY_TOPIC is set")
 
+        # How close a note must be to count; `python -m voice_pc_agent.memory_check` measures it.
+        memory_min_similarity = float(os.environ.get("MEMORY_MIN_SIMILARITY") or "0.6")
+        if not 0 < memory_min_similarity < 1:
+            raise ValueError("MEMORY_MIN_SIMILARITY must be between 0 and 1")
+
         return cls(
             worker_ws_url=worker_ws_url,
             pc_token=pc_token,
@@ -168,6 +175,10 @@ class Settings:
             # Looks at what is under each click before it happens
             # (screen_check.py). "log" only records what "on" would ask.
             screen_check=screen_check_mode(os.environ.get("SCREEN_CHECK", "off")),
+            # Looks up notes before each model request and notes down what it
+            # did afterwards (memory.py). "Remember that ..." works without it.
+            enable_auto_memory=os.environ.get("ENABLE_AUTO_MEMORY", "false").lower() == "true",
+            memory_min_similarity=memory_min_similarity,
             # Ends the current command from any window (runner.py). Blank
             # turns it off.
             stop_hotkey=os.environ.get("STOP_HOTKEY", "ctrl+alt+backspace").strip(),

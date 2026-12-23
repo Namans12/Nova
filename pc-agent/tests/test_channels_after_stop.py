@@ -32,7 +32,7 @@ class FakeRunner:
         self.results = results
         self.handled: list[str] = []
 
-    async def handle(self, utterance, history=None, location=None, *, say_now=None) -> DispatchResult:
+    async def handle(self, utterance, history=None, location=None, *, say_now=None, from_owner=True) -> DispatchResult:
         self.handled.append(utterance)
         return self.results.get(utterance, DispatchResult("done", "x"))
 

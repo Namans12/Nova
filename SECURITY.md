@@ -279,15 +279,47 @@ then lower the safer modes and raise the riskier keys and text:
   (bundles `kill` under the same name as list/info), `Registry` (bundles
   write/delete under the same name as read).
 
-**cogmem** (8 tools, task #5, the owner's own repo vendored as a git
-submodule): all reads and additive writes are Tier 0 (nothing here can make
-NOVA lose knowledge it already has, only gain or reshuffle it) except:
+**cogmem** (11 tools, task #5, the owner's own repo vendored as a git
+submodule). Tier 0 covers `recall`, `read_graph`, `stats`, `set_project`,
+`find_notes`, `remember`, `forget`, `save_steps` and `consolidate`. `forget`
+hides one note and NOVA says which one. The rest:
 
 * **Tier 1**: `forget_old` — bounded time-based decay, shielded by
   importance/access, but a genuine reduction in what's recallable.
 * **Tier 2**: `reset_memory` — wipes every memory, the entire entity graph,
   and all skills. Cogmem's own web UI gates this exact action behind a
   `confirm()` dialog; the gate does the same, one level up.
+
+Tier 0 doesn't mean the model may call them. `find_notes`, `remember`,
+`forget`, `save_steps`, `set_project` and `consolidate` are only for NOVA
+itself, acting on
+what the owner said (`OWNER_ONLY_TOOLS` in `policy.py`). Otherwise a web page
+could talk the model into saving a false note or hiding a true one. The model
+isn't offered them, and the gate refuses them if it calls one anyway. Triggers
+don't count as the owner, because the model can create triggers.
+
+What is kept, and where it goes:
+
+* Notes, saved steps and their vectors are in `pc-agent/cogmem-memory.sqlite`,
+  not encrypted. Vectors are computed by Ollama on the same PC.
+* Forgetting hides a note from every search but leaves the text in that file.
+  Automatic notes are deleted after 90 days. `reset_memory` deletes everything.
+* "Remember that ..." refuses text that looks like a password, PIN, token or
+  card number. That check goes by patterns, so it can miss one, and it only
+  keeps the text out of the notes: the sentence itself still passes through
+  Alexa and the Worker's conversation history like any other.
+* Before this change the model could save notes. Those are never added to
+  requests automatically, and NOVA says so when it reads one out.
+* Saved steps name apps and buttons, never typed text. Button names come from
+  the screen, so a web page can choose them. The model gets them as a hint, and
+  every call it makes is still checked by the gate.
+* With `ENABLE_AUTO_MEMORY=true`, up to five matching notes go with each
+  request to the model that answers it, which can be Codex in the cloud. When it
+  is `false`, only steps the owner saved are sent. Either way the model can
+  search notes itself with `recall`.
+* Automatic notes hold what the owner asked and a list of actions such as
+  "opened notepad, clicked, typed". They never include the model's answer, typed
+  text, search terms or button names.
 
 **Web search** (6 tools, task #6, SearXNG primary + DuckDuckGo zero-infra
 fallback): every tool is Tier 0 — read-only information lookups with no

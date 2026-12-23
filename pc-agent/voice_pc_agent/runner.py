@@ -58,12 +58,14 @@ class CommandRunner:
         location: dict[str, str] | None = None,
         *,
         say_now: Callable[[str], Awaitable[float]] | None = None,
+        from_owner: bool = True,
     ) -> DispatchResult:
-        """`say_now` speaks on the caller's own device while it waits."""
+        """`say_now` speaks on the caller's own device while it waits.
+        `from_owner` is False for triggers, which may not change notes."""
         if is_stop_request(utterance):
             return DispatchResult(await self.stop(), "stopped")
         if self._dispatcher.skips_queue(utterance):
-            token = current_run.set(Run())  # only gives its audit rows an id; the gate never sees it
+            token = current_run.set(Run(from_owner=from_owner))  # only gives its audit rows an id; the gate never sees it
             try:
                 return await self._dispatcher.handle(utterance, history=history, location=location)
             finally:
@@ -88,6 +90,7 @@ class CommandRunner:
             if self._needs_restart:
                 return DispatchResult(RESTART_NEEDED, "needs_restart")
             run = self._control.begin()
+            run.from_owner = from_owner
             self._task = asyncio.create_task(self._carry_out(run, utterance, history, location))
             try:
                 return await self._task

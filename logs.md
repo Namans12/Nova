@@ -876,3 +876,23 @@ An independent review then found ten defects, all fixed with a test each. The ma
 **Open issues / follow-ups:**
 - **The lookup has never run on Windows.** `docs/windows-checklist-click-check.md` covers it.
 - Whether `on` asks too often is unknown until `log` has run for a few days, Chrome especially.
+
+---
+
+## 2026-12-23 — Memory: remember, ask and forget by voice; notes and saved steps for the model
+**Author:** Claude
+**Task:** `docs/superpowers/specs/2026-12-23-safety-and-memory-design.md`, Part 2; plan in `docs/superpowers/plans/2026-12-23-memory.md`
+**Changed:**
+- New `notes.py` (the notes database), `memory_phrases.py` (what the owner said, and what looks like a password), `memory.py` (what NOVA does and says), `steps.py` (what a tool call did, in words), `memory_check.py` (measures `MEMORY_MIN_SIMILARITY`).
+- `cogmem_server.py` is now a thin layer over `notes.py`, with four new tools. `cogmem-llm` itself is unchanged.
+- `policy.py`, `gate/middleware.py`: `OWNER_ONLY_TOOLS`, which the model can't call. `dispatcher.py`: memory phrases before the instant commands, notes after the request.
+- `gate/server.py`: `OLLAMA_EMBED_URL`, `OLLAMA_EMBED_MODEL` and `COGMEM_DB` now reach the memory process.
+- `.env.example`: `ENABLE_AUTO_MEMORY` (default `false`) and `MEMORY_MIN_SIMILARITY` added; `OLLAMA_EMBED_DIM` and `OLLAMA_EMBED_TIMEOUT_SEC` removed, because nothing reads them.
+
+**Why:** The old memory silently dropped plain facts such as "I live in Delhi", stored hashed stand-in vectors when Ollama was off and never replaced them, and let the model save whatever a web page told it to.
+**Verified:** Unit tests on macOS through the real gate rules, memory server code and database, with a stand-in for Ollama. The memory process was also run behind the real gate over HTTP, and on a database made by the old code while the file was locked or read-only. An independent review found 14 defects, for example "forget" hiding the wrong note, "1.5 mg" not being saved because "15 mg" was already there, and passwords made of ordinary words being kept. Its recheck found eight more, some caused by the fixes. All are fixed with tests; that last round has not been reviewed again.
+**Open issues / follow-ups:**
+- **Nothing here has run on Windows or with the real Ollama model.** `docs/windows-checklist-memory.md` covers it. The 0.6 cut-off is a guess until `memory_check` has run there.
+- The password check goes by patterns. It refuses some harmless notes ("my pin code is 110001") and can miss a password that isn't called one.
+- Forgotten notes are hidden, not erased.
+- `consolidate` is still not used.

@@ -1,234 +1,152 @@
-"""NOVA's durable-memory MCP server: wraps `cogmem-llm` (the owner's own
-repo, vendored as a git submodule at pc-agent/cogmem-llm) so it can be
-mounted as a gate upstream exactly like Desktop Commander/Windows-MCP.
+"""NOVA's memory server: the notes in notes.py, as tools behind the gate.
 
-Deliberately bypasses cogmem's own CognitiveAgent.chat()/handle() -- those
-call the configured LLM backend to *generate a reply*, which isn't what NOVA
-needs (Pi/Codex/Claude already does the reasoning). Only the memory
-read/write primitives (perceive, recall, the graph, maintenance) are
-exposed; cogmem's own LLM backend is used solely for importance scoring and
-entity extraction on write, same as its own server.py. With no
-GEMINI_API_KEY/GROQ_API_KEY/AZURE_OPENAI_API_KEY set, that backend is the
-deterministic offline stub (cogmem/llm/offline_stub.py) -- fully local, no
-new API key required, matching every other upstream already in the gate.
-That choice is deliberate and UNCHANGED by the embedding fix below --
-reasoning (complete()) stays the offline stub; only embed() is upgraded.
+It keeps cogmem's database, ranking, graph and step library (`cogmem-llm`, the
+owner's own repo, a git submodule), but not cogmem's chat loop: Pi already does
+the reasoning. Which of these tools the model may use is decided in policy.py
+(OWNER_ONLY_TOOLS).
 
-**Real embeddings, not the hashed stand-in.** `LLMClient.embed()`'s own
-default (cogmem/llm/local_embed.py) is a deterministic hashed character-
-trigram vector, not real semantic search, on EVERY backend in the vendored
-submodule (confirmed by reading it: the module docstring says so plainly,
-though the top-level README's retrieval description doesn't surface this).
-Rather than editing the submodule (a separate repo the owner owns) or
-switching it to the `improved` branch (a much larger change -- Neo4j graph
-option, RL/bandit skill feedback, file ingestion, large rewrites across
-five core files, none of it needed just to fix this one method), this
-overrides ONLY `embed()` on the already-constructed client instance, in
-place, with a call to a locally-running Ollama server. `complete()` --
-reasoning -- is untouched. Falls back to the original hashed embedder if
-Ollama isn't reachable (model not pulled, service not running), so a
-missing Ollama install degrades semantic quality, it never breaks memory
-read/write.
+Vectors come from Ollama on this PC. When it isn't running, notes are still
+saved and found, by words instead of meaning.
 
-Run: python -m voice_pc_agent.cogmem_server (stdio transport, spawned by
-gate/server.py exactly like Desktop Commander/Windows-MCP are).
+Run: python -m voice_pc_agent.cogmem_server (stdio, started by gate/server.py).
 """
 from __future__ import annotations
 
 import logging
 import os
-import sys
 import threading
-import types
 from pathlib import Path
 
-import requests
+import httpx
+from fastmcp import FastMCP
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cogmem-llm"))
+from .notes import DEFAULT_MODEL, EmbedFailed, EmbedRefused, NoteStore
 
-from cogmem import CognitiveAgent, MemoryStore  # noqa: E402
-from cogmem.llm.base import LLMClient  # noqa: E402
-from cogmem.loops.maintenance import DecayConfig, apply_decay  # noqa: E402
-from cogmem.loops.consolidation import consolidate  # noqa: E402
-from cogmem.memory.retrieval import NO_FILTER  # noqa: E402
-from fastmcp import FastMCP  # noqa: E402
-
-DB_PATH = os.environ.get(
-    "COGMEM_DB", str(Path(__file__).resolve().parents[1] / "cogmem-memory.sqlite")
-)
-OLLAMA_EMBED_URL = os.environ.get("OLLAMA_EMBED_URL", "http://127.0.0.1:11434/api/embed")
-OLLAMA_EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-OLLAMA_EMBED_DIM = int(os.environ.get("OLLAMA_EMBED_DIM", "768"))
-_OLLAMA_TIMEOUT_SEC = float(os.environ.get("OLLAMA_EMBED_TIMEOUT_SEC", "60"))
+_MEMORY_TYPES = ("episodic", "semantic", "reflective", "affective", "action")
 
 
-def _fallback_embedding(text: str) -> list[float]:
-    """Return the deterministic fallback at the same width as Nomic.
-
-    cogmem's bundled fallback is 256-dimensional while Nomic is 768-
-    dimensional. Padding the fallback keeps a temporary Ollama outage from
-    writing mixed-width vectors that would make a later matrix search fail.
-    """
-    from cogmem.llm.local_embed import embed_text
-
-    fallback = embed_text(text)
-    if len(fallback) < OLLAMA_EMBED_DIM:
-        return fallback + [0.0] * (OLLAMA_EMBED_DIM - len(fallback))
-    return fallback[:OLLAMA_EMBED_DIM]
+def _model() -> str:
+    return os.environ.get("OLLAMA_EMBED_MODEL") or DEFAULT_MODEL
 
 
-def _ollama_embed(self: LLMClient, text: str) -> list[float]:
-    """Bound onto the constructed client's `embed` in place of the default
-    hashed fallback (see module docstring). `self` is the LLMClient instance
-    this gets attached to via types.MethodType -- not used directly, kept
-    only so the signature matches what it's replacing."""
+def ollama_embed(text: str, timeout: float) -> list[float]:
+    url = os.environ.get("OLLAMA_EMBED_URL", "http://127.0.0.1:11434/api/embed")
+    # The older endpoint names its input and output differently.
+    legacy = url.rstrip("/").endswith("/api/embeddings")
+    response = httpx.post(
+        url,
+        json={
+            "model": _model(),
+            "prompt" if legacy else "input": text,
+            "keep_alive": "30m",
+        },
+        timeout=timeout,
+        trust_env=False,  # Windows' proxy settings must not get to see notes
+    )
+    if response.status_code == 400:
+        raise EmbedRefused(response.text[:200])
+    if response.status_code >= 500:
+        raise EmbedFailed(response.text[:200])
+    response.raise_for_status()  # 404 means the model still has to be pulled
     try:
-        # `/api/embed` is Ollama's current batch embedding endpoint. Keep the
-        # response parser tolerant of the older singular `/api/embeddings`
-        # shape too, so an existing custom OLLAMA_EMBED_URL remains valid.
-        is_legacy_endpoint = OLLAMA_EMBED_URL.rstrip("/").endswith("/api/embeddings")
-        request_body = {
-            "model": OLLAMA_EMBED_MODEL,
-            "prompt" if is_legacy_endpoint else "input": text,
-        }
-        response = requests.post(OLLAMA_EMBED_URL, json=request_body, timeout=_OLLAMA_TIMEOUT_SEC)
-        response.raise_for_status()
         payload = response.json()
-        if payload.get("embeddings"):
-            embedding = payload["embeddings"][0]
-        else:
-            embedding = payload.get("embedding")
-        if not embedding:
-            raise ValueError("Ollama returned an empty embedding")
-        return embedding
+        return payload["embedding"] if legacy else payload["embeddings"][0]
+    except (ValueError, LookupError, TypeError) as error:
+        raise EmbedFailed("no vector in the answer") from error
+
+
+def make_server(store: NoteStore) -> FastMCP:
+    mcp = FastMCP("cogmem")
+
+    @mcp.tool
+    def recall(query: str, k: int = 5, project: str | None = None) -> dict:
+        """Search the owner's notes for what is relevant to query. `similarity`
+        says how close a note's meaning is; `score` also counts age and
+        importance. A note of kind "unconfirmed" was not saved by the owner and
+        may be wrong. An explicit project limits it to that project's notes plus
+        general ones."""
+        return {"results": store.recall(query, k, project)}
+
+    @mcp.tool
+    def read_graph(limit: int = 100) -> dict:
+        """List the people and things mentioned in the notes, and how they are
+        connected."""
+        return store.graph(limit)
+
+    @mcp.tool
+    def stats() -> dict:
+        """How many notes there are, by type, and the current project."""
+        with store.lock:
+            counts = {mtype: store.agent.store.count(mtype=mtype, status="active") for mtype in _MEMORY_TYPES}
+            return {
+                "total": store.agent.store.count(status="active"), "counts": counts,
+                "active_project": store.agent.active_project or "(global)",
+            }
+
+    @mcp.tool
+    def set_project(project: str | None) -> dict:
+        """Switch the current project. Notes saved from now on are tagged with
+        it. Empty goes back to general notes."""
+        with store.lock:
+            store.agent.set_project(project)
+            return {"active_project": store.agent.active_project or "(global)"}
+
+    @mcp.tool
+    def remember(text: str, kind: str = "fact") -> dict:
+        """Save a note. Always stored; the same note again gets today's date."""
+        return {"memory_id": store.remember(text, kind)}
+
+    @mcp.tool
+    def find_notes(
+        text: str, min_similarity: float, limit: int = 5, owner_asks: bool = False, notes: bool = True, steps: bool = False,
+    ) -> dict:
+        """The notes and saved steps close to a request, for NOVA itself."""
+        return store.find(text, min_similarity, limit, owner_asks=owner_asks, notes=notes, steps=steps)
+
+    @mcp.tool
+    def forget(text: str, min_similarity: float, steps: bool = False) -> dict:
+        """Hide the closest note, or the closest saved steps, and say which."""
+        return {"forgotten": store.forget(text, min_similarity, steps=steps)}
+
+    @mcp.tool
+    def save_steps(request: str, steps: list[str]) -> dict:
+        """Keep how a request was done."""
+        return {"steps_id": store.save_steps(request, steps)}
+
+    @mcp.tool
+    def consolidate() -> dict:
+        """Maintenance: join related older memories into summaries. Not in use
+        until a local model writes the summaries: the offline one cuts them at
+        400 characters."""
+        return {"created": store.consolidate()}
+
+    @mcp.tool
+    def forget_old() -> dict:
+        """Maintenance: hide memories that have faded with time. Notes the
+        owner asked for are never among them."""
+        return {"forgotten": store.fade()}
+
+    @mcp.tool
+    def reset_memory() -> dict:
+        """Wipe ALL memory: every note, the graph and all saved steps.
+        Irreversible."""
+        store.wipe()
+        return {"reset": True}
+
+    return mcp
+
+
+def open_store() -> NoteStore:
+    """Open the notes and start looking after them in the background."""
+    path = os.environ.get("COGMEM_DB") or Path(__file__).resolve().parents[1] / "cogmem-memory.sqlite"
+    store = NoteStore(path, ollama_embed, model=_model())
+    try:
+        store.repair()
     except Exception:
-        logging.warning(
-            "Ollama embedding call failed (model=%r, url=%r) -- falling back to the hashed "
-            "local embedder for this call; memory read/write still works, just less precisely",
-            OLLAMA_EMBED_MODEL, OLLAMA_EMBED_URL, exc_info=True,
-        )
-        return _fallback_embedding(text)
-
-
-_lock = threading.Lock()
-_agent = CognitiveAgent(store=MemoryStore(DB_PATH, check_same_thread=False))
-_agent.llm.embed = types.MethodType(_ollama_embed, _agent.llm)
-
-mcp = FastMCP("cogmem")
-
-
-@mcp.tool
-def remember(text: str, project: str | None = None, mtype_hint: str | None = None) -> dict:
-    """Store an observation/fact in durable memory. Cogmem itself decides
-    whether it's worth keeping (pure questions with no durable fact are
-    dropped) and what type it is (episodic/semantic/reflective), unless
-    mtype_hint overrides the type. Leaving project unset tags it with
-    whatever project set_project() last activated (global if none); pass an
-    explicit project name to override that for just this one call."""
-    with _lock:
-        memory_id = _agent.perceive(
-            text, project=project if project else "__active__", source="nova", mtype_hint=mtype_hint,
-        )
-    return {"stored": memory_id is not None, "memory_id": memory_id}
-
-
-@mcp.tool
-def recall(query: str, k: int = 5, project: str | None = None) -> dict:
-    """Search durable memory for what's relevant to query. Leaving project
-    unset searches everything (global + every project); pass an explicit
-    project name to scope to that project's memories plus global ones."""
-    with _lock:
-        hits = _agent.controller.recall(query, k=k, project=project if project else NO_FILTER)
-    return {
-        "results": [
-            {"text": mem.text, "score": round(score, 3), "mtype": mem.mtype,
-             "importance": mem.importance, "project": mem.project or "global"}
-            for mem, score in hits
-        ]
-    }
-
-
-@mcp.tool
-def read_graph(limit: int = 100) -> dict:
-    """List the entities and relationships cogmem has extracted from
-    everything remembered so far (who/what is connected to what)."""
-    with _lock:
-        conn = _agent.store.conn
-        entities = [
-            {"name": r["name"], "etype": r["etype"]}
-            for r in conn.execute("SELECT name, etype FROM entities LIMIT ?", (limit,))
-        ]
-        edges = [
-            {"src": r["src"], "rel": r["rel"], "dst": r["dst"]}
-            for r in conn.execute(
-                "SELECT e.rel, s.name src, d.name dst FROM edges e "
-                "JOIN entities s ON e.src = s.id JOIN entities d ON e.dst = d.id LIMIT ?",
-                (limit,),
-            )
-        ]
-    return {"entities": entities, "relations": edges}
-
-
-@mcp.tool
-def set_project(project: str | None) -> dict:
-    """Switch cogmem's active project scope. Memories written after this
-    call are tagged with this project; recall sees global memories plus this
-    project's. Pass null/empty to go back to global-only scope."""
-    with _lock:
-        _agent.set_project(project)
-    return {"active_project": _agent.active_project or "(global)"}
-
-
-@mcp.tool
-def stats() -> dict:
-    """Memory counts by type, and the current active project."""
-    with _lock:
-        counts = {
-            mtype: _agent.store.count(mtype=mtype)
-            for mtype in ("episodic", "semantic", "reflective", "affective")
-        }
-        total = _agent.store.count()
-        active_project = _agent.active_project or "(global)"
-    return {"total": total, "counts": counts, "active_project": active_project}
-
-
-@mcp.tool
-def consolidate() -> dict:
-    """Maintenance: cluster related episodic memories and promote a
-    summary to semantic memory. Additive only -- source episodes are
-    archived with back-links, never deleted."""
-    with _lock:
-        created = consolidate(_agent.controller, min_cluster=2, sim_threshold=0.35)
-    return {"created": len(created)}
-
-
-@mcp.tool
-def forget_old() -> dict:
-    """Maintenance: apply time-based decay and mark memories that have
-    decayed past the forgetting threshold. Bounded, but does reduce what's
-    recallable -- shielded by importance/access per cogmem's own decay
-    config, not a blunt delete."""
-    with _lock:
-        forgotten = apply_decay(_agent.store, DecayConfig())
-    return {"forgotten": len(forgotten)}
-
-
-@mcp.tool
-def reset_memory() -> dict:
-    """Wipe ALL memory -- every episodic/semantic/reflective/affective
-    memory, the entire entity graph, and all learned skills. Irreversible.
-    Mirrors cogmem's own web UI, which gates this same action behind a
-    confirm() dialog -- this tool is gated the same way, at the NOVA gate
-    level instead."""
-    with _lock:
-        conn = _agent.store.conn
-        conn.executescript(
-            "DELETE FROM memories; DELETE FROM vectors; DELETE FROM entities; "
-            "DELETE FROM edges; DELETE FROM skills;"
-        )
-        conn.commit()
-    return {"reset": True}
+        logging.exception("Could not replace the old vectors; trying again later")
+    threading.Thread(target=store.run_worker, name="nova-notes", daemon=True).start()
+    return store
 
 
 if __name__ == "__main__":
-    mcp.run()
+    make_server(open_store()).run()

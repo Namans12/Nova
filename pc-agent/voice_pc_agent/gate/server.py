@@ -56,6 +56,12 @@ def _build_upstream_servers(*, searxng_url: str) -> dict:
                 "command": sys.executable,
                 "args": ["-m", "voice_pc_agent.cogmem_server"],
                 "cwd": str(_PC_AGENT_ROOT),
+                # Child servers get only a few standard variables, so settings
+                # from .env have to be passed on by name.
+                "env": {
+                    name: os.environ[name]
+                    for name in ("OLLAMA_EMBED_URL", "OLLAMA_EMBED_MODEL", "COGMEM_DB") if os.environ.get(name)
+                },
             },
             # mcp-searxng, installed globally via `npm install -g
             # mcp-searxng` (verified installed and working 2026-08-08). Talks

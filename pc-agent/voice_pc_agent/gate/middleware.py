@@ -14,6 +14,7 @@ from ..approvals import ApprovalManager
 from ..audit import AuditLog
 from ..config import TOOL_CALL_LIMIT_SEC
 from ..policy import (
+    OWNER_ONLY_TOOLS,
     WINDOWS_MCP_PREFIX,
     Decision,
     PolicyEngine,
@@ -23,8 +24,9 @@ from ..policy import (
     narrowed_arguments,
     started_label,
 )
-from ..run_control import Run, RunControl
-from ..screen_check import Check, ScreenCheck
+from ..run_control import Run, RunControl, asking_itself
+from ..screen_check import Check, Finding, ScreenCheck
+from ..steps import describe
 
 # Belt-and-suspenders on top of the policy table (policy.py): set_config_value
 # can rewrite Desktop Commander's OWN blocked-commands/allowed-directories
@@ -55,6 +57,12 @@ def _summarize_arguments(arguments: dict | None) -> str:
 
 def _deny_result(message: str) -> ToolResult:
     return ToolResult(content=[mt.TextContent(type="text", text=message)], is_error=True)
+
+
+def _note_step(run: Run, tool: str, arguments: dict | None, controls: tuple[Finding, ...], result: ToolResult) -> None:
+    step = None if getattr(result, "is_error", False) else describe(tool, arguments, controls)
+    if step is not None:
+        run.steps.append(step)
 
 
 class _CommandEnded(Exception):
@@ -252,12 +260,22 @@ class PolicyGateMiddleware(Middleware):
             await self._audit.resolve(row_id, "denied")
             return _deny_result(f"{tool_name} is never allowed, regardless of approval.")
 
+        if tool_name in OWNER_ONLY_TOOLS and not asking_itself.get():
+            logging.warning("Gate: refused %s, which only NOVA itself may call", tool_name)
+            row_id = await self._audit.record(
+                utterance=detail, action=tool_name, tier=2, decision="deny", reason="only for what the owner says",
+                command_id=command_id,
+            )
+            await self._audit.resolve(row_id, "denied")
+            return _deny_result("Only the owner can change NOVA's notes, by saying so: 'remember that ...'.")
+
         # Arguments, not just the name: a tool's tier can depend on which
         # mode it was called in (FileSystem read vs delete, Type with or
         # without press_enter). See policy.py's _ARG_RULES for why, and for
         # the fail-closed guarantee when arguments are missing or malformed.
         result = self._policy.evaluate(tool_name, arguments=arguments)
         check = await self._look(tool_name, arguments) if result.decision is not Decision.DENY else None
+        controls = check.findings if check is not None else ()
         if check is not None and self._screen.mode == "log":
             note = check.note(already_asks=result.decision is Decision.ASK)
             result = PolicyResult(result.decision, result.tier, f"{result.reason}; {note}")
@@ -308,6 +326,7 @@ class PolicyGateMiddleware(Middleware):
                 await self._audit.resolve(row_id, "failed")
                 raise
             await self._audit.resolve(row_id, "failed" if getattr(tool_result, "is_error", False) else "completed")
+            _note_step(run, tool_name, arguments, controls, tool_result)
             return tool_result
 
         if result.decision is Decision.DENY:
@@ -332,7 +351,9 @@ class PolicyGateMiddleware(Middleware):
         if not outcome.approved:
             return _deny_result(f"Approval for {tool_name} was denied or timed out.")
         try:
-            return await call_next(context)
+            tool_result = await call_next(context)
+            _note_step(run, tool_name, arguments, controls, tool_result)
+            return tool_result
         except _CommandEnded:
             await self._audit.resolve(row_id, "approved_but_not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")

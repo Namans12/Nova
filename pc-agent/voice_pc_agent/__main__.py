@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import websockets
+from fastmcp import FastMCP
 
 from .approvals import ApprovalManager
 from .audit import AuditLog
@@ -19,6 +20,7 @@ from . import echo_server
 from .gate import _connect_persistent_upstream_client, build_gate
 from .hotkey import StopHotkey
 from .local_voice import EchoVoice, LocalVoice
+from .memory import Memory
 from .policy import PolicyEngine
 from .run_control import RunControl
 from .runner import CommandRunner
@@ -254,6 +256,12 @@ def make_screen_check(mode: str) -> ScreenCheck | None:
     return ScreenCheck(mode, lookup)
 
 
+def make_memory(gate: FastMCP, settings: Settings) -> Memory:
+    return Memory(
+        gate, min_similarity=settings.memory_min_similarity, auto=settings.enable_auto_memory, dry_run=settings.dry_run,
+    )
+
+
 async def run() -> None:
     settings = Settings.from_environment()
     policy = PolicyEngine()
@@ -325,6 +333,7 @@ async def run() -> None:
             control=control, dry_run=settings.dry_run,
             screen=make_screen_check(settings.screen_check),
         )
+        dispatcher.memory = make_memory(gate, settings)
         gate_task = asyncio.create_task(
             gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)
         )

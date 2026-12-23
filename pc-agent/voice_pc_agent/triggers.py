@@ -302,7 +302,7 @@ async def fire_trigger(dispatcher, speaker, trigger: Trigger, *, approvals=None,
     Returns False if the owner stopped it.
     """
     try:
-        result = await dispatcher.handle(trigger.message, history=None, say_now=speaker.say)
+        result = await dispatcher.handle(trigger.message, history=None, say_now=speaker.say, from_owner=False)
         if result.category == "stopped":
             return False  # the owner stopped it and has already been told
         await speaker.say(result.spoken)

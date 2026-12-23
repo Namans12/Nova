@@ -119,14 +119,18 @@ COGMEM_PREFIX = "cogmem_"  # gate/server.py's _UPSTREAM_SERVERS key for the cogm
 
 # cogmem-llm (task #5, the owner's own repo, vendored as a git submodule),
 # wrapped as its own MCP server (voice_pc_agent/cogmem_server.py) and
-# verified live the same way as every other upstream: real stdio
-# fastmcp.Client connection, real remember/recall/reset round trip. 8/8
-# tools classified.
+# checked against the server's real tool list in tests/test_memory.py.
 COGMEM_TOOLS: tuple[str, ...] = (
-    "recall", "read_graph", "stats",
-    "remember", "set_project", "consolidate",
+    "recall", "read_graph", "stats", "find_notes",
+    "remember", "forget", "save_steps", "set_project", "consolidate",
     "forget_old",
     "reset_memory",
+)
+# Only NOVA itself may call these, for something the owner said. Otherwise a
+# web page could talk the model into saving or hiding a note. The model isn't
+# offered them, and the gate refuses them too.
+OWNER_ONLY_TOOLS: frozenset[str] = frozenset(
+    f"{COGMEM_PREFIX}{name}" for name in ("find_notes", "remember", "forget", "save_steps", "set_project", "consolidate")
 )
 
 SEARXNG_PREFIX = "searxng_"  # gate/server.py's _UPSTREAM_SERVERS key for mcp-searxng
@@ -233,7 +237,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
     | {f"{WINDOWS_MCP_PREFIX}{name}" for name in (
         "DisplayInventory", "Scrape", "Screenshot", "Snapshot", "Wait", "WaitFor",
     )}
-    | {f"{COGMEM_PREFIX}{name}" for name in ("recall", "read_graph", "stats")}
+    | {f"{COGMEM_PREFIX}{name}" for name in ("recall", "read_graph", "stats", "find_notes")}
     | {f"{SEARXNG_PREFIX}{name}" for name in SEARXNG_TOOLS}
     | {f"{DUCKDUCKGO_PREFIX}{name}" for name in DUCKDUCKGO_TOOLS}
     | {f"{ECHO_PREFIX}list_devices", f"{NOVA_TRIGGERS_PREFIX}list_triggers"}
@@ -607,16 +611,16 @@ _TIER_TABLE: dict[str, Tier] = {
     f"{WINDOWS_MCP_PREFIX}PowerShell": Tier.MANUAL,
     f"{WINDOWS_MCP_PREFIX}Registry": Tier.MANUAL,
 
-    # --- cogmem-llm memory server (task #5, verified live, 8/8 tools classified) ---
-    # Tier 0: reads, and writes that are purely additive -- nothing here can
-    # make NOVA lose knowledge it already has, only gain or reshuffle it.
-    # remember()/consolidate() never delete: consider_write can skip storing
-    # a low-value observation, and consolidate() archives (not deletes)
-    # source episodes behind a back-link when it promotes a summary.
+    # --- cogmem-llm memory server  (task #5) ---
+    # Tier 0: reads, additive writes, and forget, which hides one note the
+    # owner named and says which. Who may call them is OWNER_ONLY_TOOLS' job.
     f"{COGMEM_PREFIX}recall": Tier.AUTO,
     f"{COGMEM_PREFIX}read_graph": Tier.AUTO,
     f"{COGMEM_PREFIX}stats": Tier.AUTO,
+    f"{COGMEM_PREFIX}find_notes": Tier.AUTO,
     f"{COGMEM_PREFIX}remember": Tier.AUTO,
+    f"{COGMEM_PREFIX}forget": Tier.AUTO,
+    f"{COGMEM_PREFIX}save_steps": Tier.AUTO,
     f"{COGMEM_PREFIX}set_project": Tier.AUTO,
     f"{COGMEM_PREFIX}consolidate": Tier.AUTO,
 
