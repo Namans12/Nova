@@ -402,14 +402,35 @@ that login. `models.py` starts it with:
   environment. Before each request NOVA also runs `claude auth status`, and
   refuses if Claude Code is signed in with an API key instead of a plan.
 
+Antigravity (`NAVIGATION_MODEL=antigravity`, or "ask Antigravity to ...") runs as
+the official `agy` program, signed in with the owner's Google account. NOVA never
+reads or passes on that login. It has no switch that turns everything else off,
+so `models.py` uses three layers, all in a temporary folder:
+
+- An agent file that replaces Antigravity's own tools and the owner's other
+  connectors with the gate. If that file isn't found, `agy` refuses to start.
+  Three small helpers remain: `list_resources`, `read_resource`, `manage_task`.
+- A hook that refuses every tool except the gate's, which covers those helpers.
+  Antigravity lets a call through if a hook crashes, so this isn't the only layer.
+- Session settings that deny commands, files and web access. Permissions the
+  owner saved in Antigravity still apply, but a deny always wins over them. A
+  saved rule that asks about or denies MCP tools blocks NOVA's too, and NOVA says so.
+
+It also gets a space after every `@`, no API keys, no Google Cloud settings and
+none of NOVA's secrets. AI credits are off, and NOVA refuses to use it if it is
+signed in with a Google Cloud project. Two things to know: Antigravity still
+starts the owner's other connectors in the background, although the model can't
+use them, and it keeps every request and tool result in
+`~/.gemini/antigravity-cli`, with no option to turn that off.
+
 A local model (`NAVIGATION_MODEL=ollama`) gets seven screen tools: `Snapshot`,
 `Click`, `Type`, `Scroll`, `Shortcut`, `Wait` and `App`. It never gets
 PowerShell, processes, the registry or file changes. Small models make more
 mistakes and are easier to mislead with text on a web page, so turn
 `SCREEN_CHECK` on before using one.
 
-The request, conversation history and notes go to `pi` and `claude` on standard
-input. On Windows `pi` is a `.CMD` file, so its arguments pass through
+The request, conversation history and notes go to `pi`, `claude` and `agy` on
+standard input. On Windows `pi` is a `.CMD` file, so its arguments pass through
 `cmd.exe`, which could treat characters in them as commands.
 
 Before adding an action:

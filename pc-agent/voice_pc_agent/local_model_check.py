@@ -2,7 +2,7 @@
 It does three small tasks twice on a pretend screen. Nothing on the PC is touched.
 
 Run in pc-agent: .venv\\Scripts\\python -m voice_pc_agent.local_model_check
-Another model: add its name, for example qwen3:8b"""
+Another model: add its name, for example qwen3.5:4b"""
 from __future__ import annotations
 
 import json

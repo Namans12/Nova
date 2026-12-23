@@ -19,7 +19,8 @@ class Run:
     # the owner speaking.
     from_owner: bool = True
     steps: list[Step] = field(default_factory=list)  # what it has changed so far
-    result_limit: int | None = None  # the longest tool result, in characters, that its model can read
+    result_limit: int | None = None  # the longest tool result that its model can read, in characters
+    limit_in_bytes: bool = False  # or in bytes
 
     def note_started(self, label: str | None) -> None:
         if label and label not in self.started:

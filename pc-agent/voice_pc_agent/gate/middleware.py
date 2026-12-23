@@ -85,11 +85,12 @@ def _cut(value, left: list[int]):
     return value
 
 
-def _shorten(result: ToolResult, limit: int | None) -> ToolResult:
+def _shorten(result: ToolResult, limit: int | None, in_bytes: bool = False) -> ToolResult:
     """Cut a result its model couldn't read at all if it were longer. The model
     counts it as JSON, where quotes and line breaks take two characters."""
     def size(*forms) -> int:
-        return max(len(json.dumps(form, ensure_ascii=False, default=str)) for form in forms)
+        written = [json.dumps(form, ensure_ascii=False, default=str) for form in forms]
+        return max(len(text.encode("utf-8", errors="replace")) if in_bytes else len(text) for text in written)
 
     texts = [part.text for part in result.content if isinstance(part, mt.TextContent)]
     whole, structured = size(texts, result.structured_content), result.structured_content
@@ -375,7 +376,7 @@ class PolicyGateMiddleware(Middleware):
                 raise
             await self._audit.resolve(row_id, "failed" if getattr(tool_result, "is_error", False) else "completed")
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return _shorten(tool_result, run.result_limit)
+            return _shorten(tool_result, run.result_limit, run.limit_in_bytes)
 
         if result.decision is Decision.DENY:
             await self._audit.resolve(row_id, "denied")
@@ -401,7 +402,7 @@ class PolicyGateMiddleware(Middleware):
         try:
             tool_result = await call_next(context)
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return _shorten(tool_result, run.result_limit)
+            return _shorten(tool_result, run.result_limit, run.limit_in_bytes)
         except _CommandEnded:
             await self._audit.resolve(row_id, "approved_but_not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")

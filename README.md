@@ -333,13 +333,15 @@ types. None of them needs an API key.
 |---|---|---|
 | `codex` (default) | Codex, with your ChatGPT plan | Codex |
 | `claude` | Claude, with your Claude plan | Claude |
+| `antigravity` | Gemini in Google Antigravity, with your Google plan | Antigravity |
 | `ollama` | your local model | Codex |
 
 With `ENABLE_LOCAL_MODEL=true`, ordinary questions still go to the local model,
 and clear screen requests ("click ...", "scroll down") to the model above. If a
 request like "turn on word wrap" stays with the local model, name one:
-"Ask Codex to ..." and "ask Claude to ..." choose for one request. Through
-Alexa: "ask nova assistant to ask Claude to ...".
+"Ask Codex to ...", "ask Claude to ..." and "ask Antigravity to ..." (or "ask
+Gemini to ...", if it is installed) choose for one request. Through Alexa: "ask nova assistant to ask
+Claude to ...".
 
 All of them reach the PC only through the gate, so approvals, Stop, the click
 check, dry run and your notes work the same.
@@ -347,12 +349,17 @@ check, dry run and your notes work the same.
 * **Claude:** install Claude Code, run `claude` once and sign in with your plan.
   NOVA starts that program and never sees your login. Requests count towards
   your plan's limits.
+* **Antigravity:** install the Antigravity CLI, run `agy` once and sign in with
+  your Google account, not a Google Cloud project. It reads only the first 9 KB
+  or so of a screen, so use Codex or Claude for crowded pages. It also saves each
+  request, with what it saw, in `.gemini\antigravity-cli` in your user folder.
 * **Ollama:** set `LOCAL_MODEL`, then run
   `.venv\Scripts\python -m voice_pc_agent.local_model_check` in `pc-agent`. It
   tries the model on a pretend screen and says whether it's good enough. The
   model must support tools. It also needs at least 16,384 tokens of context,
   and Ollama gives it only 4,096 on graphics cards under 24 GB unless you set
-  `OLLAMA_CONTEXT_LENGTH`.
+  `OLLAMA_CONTEXT_LENGTH`. For a 4 GB graphics card, try `qwen3.5:4b` first, then
+  `granite4.1:3b`.
 
 **Persistent memory (task #5)** also has a second half beyond cogmem: the
 Cloudflare Worker's Durable Object SQLite storage (provisioned since the
@@ -489,8 +496,9 @@ an API key and usage billing) or a separately configured search provider.
   timestamp, certificate, and skill ID itself before relaying to the PC.
 * The PC authenticates its WebSocket with a different bearer token.
 * No raw shell command is accepted from speech.
-* Codex and Claude get no tools of their own when the gate is on. With the gate
-  off, Codex can only read files in the workspace and Claude can only talk. Logs contain command categories, not tokens.
+* Codex, Claude and Antigravity get no useful tools of their own when the gate is
+  on. With the gate off, Codex can only read files in the workspace and the other
+  two can only talk. Logs contain command categories, not tokens.
 * Never commit `.env`, `auth.json`, or worker secrets.
 
 See [SECURITY.md](SECURITY.md) before expanding the allowlist.

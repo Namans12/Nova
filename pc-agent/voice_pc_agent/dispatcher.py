@@ -24,8 +24,8 @@ from .config import RUN_LIMIT_SEC
 from .memory import UNAVAILABLE, Memory
 from .memory_phrases import parse
 from .models import (
-    CLAUDE_RESULT_LIMIT, CLAUDE_TOOL_PREFIX, Launch, claude_answer, claude_launch, claude_sign_in_problem,
-    claude_status_launch, pi_launch,
+    ANTIGRAVITY_RESULT_LIMIT, ANTIGRAVITY_TOOL_PREFIX, CLAUDE_RESULT_LIMIT, CLAUDE_TOOL_PREFIX, Launch, antigravity_answer,
+    antigravity_launch, antigravity_problem, claude_answer, claude_launch, claude_sign_in_problem, claude_status_launch, pi_launch,
 )
 from .policy import (
     COGMEM_PREFIX,
@@ -49,6 +49,8 @@ from .steps import Step, describe
 
 _PI_MAX_TOOL_NAME_LEN = 64
 _CLAUDE_STATUS_LIMIT_SEC = 20.0
+# The models with a program of their own; the others run in Pi.
+_OWN_PROGRAM = {"claude": "Claude", "antigravity": "Antigravity"}
 _READ_ONLY_RUN_LIMIT_SEC = 75.0  # with the gate off, Pi can only read files
 
 
@@ -256,6 +258,7 @@ class Dispatcher:
         dry_run: bool = False,
         navigation_model: str = "codex",
         claude_model: str = "sonnet",
+        antigravity_model: str = "",
         gate_url: str = "http://127.0.0.1:8790/mcp",
     ) -> None:
         self.workspace = workspace
@@ -285,8 +288,9 @@ class Dispatcher:
         self.enable_codex_echo_tools = enable_codex_echo_tools
         self.recipe_store = recipe_store
         self.dry_run = dry_run
-        self.navigation_model = navigation_model  # codex, claude or ollama
+        self.navigation_model = navigation_model  # codex, claude, antigravity or ollama
         self.claude_model = claude_model
+        self.antigravity_model = antigravity_model
         self.gate_url = gate_url
         # Set once the gate is up, because every memory call goes through it.
         self.memory: Memory | None = None
@@ -329,9 +333,9 @@ class Dispatcher:
         # needs to be "codex" specifically, and Codex, not a regex here,
         # decides intent for every request that reaches this method.
         named = self._named_model(utterance)
-        is_explicit_codex_request = named is not None  # or Claude
+        is_explicit_codex_request = named is not None  # or Claude or Antigravity
         agent_prompt = named[1] if named is not None else utterance
-        use_claude = (named[0] if named is not None else self.navigation_model) == "claude"
+        chosen = named[0] if named is not None else self.navigation_model
         # Local Qwen intentionally has no file-writing/process tools. Route
         # file-management requests to the full Codex tool surface instead of
         # letting the local model refuse them. The policy gate still applies:
@@ -360,7 +364,7 @@ class Dispatcher:
 
         if not self.enable_pi_agent:
             if is_explicit_codex_request:
-                return DispatchResult("Codex and Claude requests are disabled on this computer.", "codex_disabled")
+                return DispatchResult("Codex, Claude and Antigravity requests are disabled on this computer.", "codex_disabled")
             return DispatchResult("That command is not in the approved voice allowlist.", "rejected")
 
         # Before the instant commands: "what do you remember about the song on
@@ -435,8 +439,8 @@ class Dispatcher:
             return gated
         background = await self.memory.background(asked_for) if self.memory is not None else ""
         extra = {"background": background} if background else {}
-        if use_claude and not use_local_model:
-            extra["claude"] = True
+        if chosen in _OWN_PROGRAM and not use_local_model:
+            extra["app"] = chosen
         # Snapshot the latest audit row id before asking Codex so we can
         # tell afterward whether it actually invoked a real upstream gate
         # tool (PolicyGateMiddleware logs every one to this SAME AuditLog
@@ -917,14 +921,20 @@ class Dispatcher:
 
     @staticmethod
     def _named_model(utterance: str) -> tuple[str, str] | None:
-        """("codex" or "claude", the request) for "ask Codex to ..." and "ask
-        Claude to ...". Speech-to-text often hears Claude as cloud."""
+        """("codex", "claude" or "antigravity", the request) for "ask Codex to
+        ..." and so on. Speech-to-text often hears Claude as cloud."""
         for model, names in (
             ("codex", r"(?:ask\s+)?codex[,:.]?\s+(?:to\s+)?|tell\s+codex\s+to\s+"),
             ("claude", r"ask\s+claude?[,:.]?\s+(?:to\s+)?|(?:tell\s+claude?|(?:ask|tell)\s+cloud)\s+to\s+"),
+            ("antigravity", r"ask\s+anti[\s-]?gravity[,:.]?\s+(?:to\s+)?|tell\s+anti[\s-]?gravity\s+to\s+"),
+            # Also the name of other Google products: "ask Gemini in Chrome to ..."
+            ("gemini", r"(?:ask|tell)\s+gemini\s+to\s+|ask\s+gemini[,:.]\s+(?:to\s+)?"),
         ):
             if match := re.match(rf"^\s*{_FILLER}(?:{names})(.+?)\s*$", utterance, flags=re.IGNORECASE):
-                return model, match[1]
+                if model != "gemini":
+                    return model, match[1]
+                if shutil.which("agy") is not None:
+                    return "antigravity", match[1]
         return None
 
     async def _ask_model(
@@ -937,9 +947,10 @@ class Dispatcher:
         model: str | None = None,
         local_mode: bool = False,
         background: str = "",
-        claude: bool = False,
+        app: str = "pi",
     ) -> str:
-        """Ask Claude if `claude`, else Codex or the local model through Pi."""
+        """Ask Claude or Antigravity if `app` says so, else Codex or the local model through Pi."""
+        claude, antigravity = app == "claude", app == "antigravity"
         navigates = local_mode and self.navigation_model == "ollama"
         if self.enable_gate:
             # Real device control (task #11): none of Pi's own built-in tools
@@ -964,9 +975,10 @@ class Dispatcher:
             if not self.enable_codex_echo_tools:
                 offered = tuple(name for name in offered if not name.startswith(ECHO_PREFIX))
             gate_tools = ",".join(_pi_visible_tool_name(name) for name in offered)
+            tool_prefix = {"claude": CLAUDE_TOOL_PREFIX, "antigravity": ANTIGRAVITY_TOOL_PREFIX}.get(app, GATE_TOOL_PREFIX)
             policy = (
                 "You are responding to a spoken request. Work only in the workspace, "
-                f"{self.workspace}. Use the {CLAUDE_TOOL_PREFIX if claude else GATE_TOOL_PREFIX}* tools to actually "
+                f"{self.workspace}. Use the {tool_prefix}* tools to actually "
                 "complete the request -- reading, writing, editing, and running processes are "
                 "all available through the gate tools and will pause for a human's approval "
                 "when needed; proceed normally rather than declining upfront. "
@@ -1025,7 +1037,7 @@ class Dispatcher:
                 policy += (
                     "You are the local NOVA assistant. Do not perform coding, repository, file-editing, "
                     f"process, PowerShell, {'' if navigates else 'browser-automation, '}or credential tasks. If the request needs "
-                    f"those capabilities, tell the user to say 'ask {'Claude' if self.navigation_model == 'claude' else 'Codex'} to ...'. "
+                    f"those capabilities, tell the user to say 'ask {_OWN_PROGRAM.get(self.navigation_model, 'Codex')} to ...'. "
                 )
             if navigates:
                 policy += _LOCAL_SCREEN_RULES
@@ -1035,7 +1047,7 @@ class Dispatcher:
         else:
             policy = (
                 "You are responding to a spoken request. Work only in the supplied workspace. "
-                f"You are read-only{'' if claude else ': inspect files if needed'}, and do not propose commands to execute. "
+                f"You are read-only{'' if app in _OWN_PROGRAM else ': inspect files if needed'}, and do not propose commands to execute. "
                 "Never read or reveal secrets, credentials, .env files, or tokens. "
                 "Give a concise, spoken-friendly answer under 90 words. Request: "
             )
@@ -1053,8 +1065,8 @@ class Dispatcher:
         # latent bug in the pre-existing codex_read_only path too, not
         # something introduced by task #11; it had just never been
         # exercised against the real `pi` binary from this code before.
-        name = "Claude" if claude else "The local model" if local_mode else "Codex"
-        command = "claude" if claude else "pi"
+        name = _OWN_PROGRAM.get(app) or ("The local model" if local_mode else "Codex")
+        command = {"claude": "claude", "antigravity": "agy"}.get(app, "pi")
         program = shutil.which(command)
         if program is None:
             return f"{name} is unavailable. The {command} command was not found on PATH."
@@ -1065,7 +1077,7 @@ class Dispatcher:
         # reconnects/restarts. --no-session already means Pi starts each
         # call with a blank slate; this is what gives Codex short-term
         # continuity instead, without needing Pi's own session state at all.
-        prompt = ("Request: " if claude else policy) + request + background
+        prompt = ("Request: " if app in _OWN_PROGRAM else policy) + request + background
         if location:
             country = location.get("countryCode", "").strip()
             postal = location.get("postalCode", "").strip()
@@ -1128,6 +1140,19 @@ class Dispatcher:
                     tools=offered if self.enable_gate else (), hidden=hidden, rules=policy.removesuffix("Request: "),
                     prompt=prompt, folder=Path(folder), environ=os.environ,
                 )
+            elif antigravity:
+                problem = antigravity_problem(Path.home())
+                if problem is not None:
+                    logging.error("Not using Antigravity: %s", problem)
+                    return problem
+                run = current_run.get()
+                if run is not None:
+                    run.result_limit, run.limit_in_bytes = ANTIGRAVITY_RESULT_LIMIT, True
+                launch = antigravity_launch(
+                    program, model=self.antigravity_model, gate_url=self.gate_url if self.enable_gate else None,
+                    tools=offered if self.enable_gate else (), rules=policy.removesuffix("Request: "), prompt=prompt,
+                    folder=Path(folder), environ=os.environ,
+                )
             else:
                 launch = pi_launch(
                     program, provider=selected_provider, model=model if model is not None else self.pi_model,
@@ -1140,6 +1165,8 @@ class Dispatcher:
         output, errors = stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
         if claude:
             return claude_answer(output, code, errors)
+        if antigravity:
+            return antigravity_answer(output, code, errors)
         if code != 0:
             # The spoken message stays generic on purpose (never read a raw
             # stack trace aloud), so the real cause goes to the log.

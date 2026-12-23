@@ -1,8 +1,10 @@
-"""How Pi and Claude are started, and which one gets a request."""
+"""How Pi, Claude and Antigravity are started, and which one gets a request."""
 from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -18,10 +20,12 @@ from tests.test_approvals import make_manager  # noqa: E402
 from voice_pc_agent.__main__ import make_dispatcher  # noqa: E402
 from voice_pc_agent.config import Settings  # noqa: E402
 from voice_pc_agent.dispatcher import Dispatcher  # noqa: E402
+from voice_pc_agent.models import _refuse  # noqa: E402
 from voice_pc_agent.run_control import Run, current_run  # noqa: E402
 from voice_pc_agent.policy import OWNER_ONLY_TOOLS, PolicyEngine  # noqa: E402
 
 SPOKEN = 'write "a & b" | c %PATH%'
+AGY_DONE = b'{"event": "init"}\n{"event": "result", "result": {"status": "SUCCESS", "response": "done\\n"}}\n'
 SCREEN_TOOLS = {"Snapshot", "Click", "Type", "Scroll", "Shortcut", "Wait", "App"}
 
 
@@ -55,6 +59,12 @@ class ModelCase(unittest.IsolatedAsyncioTestCase):
             for flag in ("--mcp-config", "--system-prompt-file"):
                 if flag in argv:
                     self.files[flag] = Path(argv[argv.index(flag) + 1]).read_text(encoding="utf-8")
+            if "--agent" in argv:
+                folder = self.folders[-1]
+                self.files.update({
+                    str(path.relative_to(folder).as_posix()): path.read_text(encoding="utf-8")
+                    for path in folder.rglob("*") if path.is_file()
+                })
             self.process = FakeProcess(self.output, self.code)
             return self.process
 
@@ -65,6 +75,9 @@ class ModelCase(unittest.IsolatedAsyncioTestCase):
             patcher = patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("voice_pc_agent.dispatcher.Path.home", lambda: self.home))
 
     def make(self, **kwargs) -> Dispatcher:
         settings = {"enable_gate": True, **kwargs}
@@ -78,21 +91,22 @@ class ModelCase(unittest.IsolatedAsyncioTestCase):
 class StartTests(ModelCase):
     async def test_nothing_spoken_is_on_a_command_line(self) -> None:
         history = [{"utterance": "earlier & <words>", "spoken": "a page said | erase"}]
-        for claude in (False, True):
-            self.output = b'{"result": "done", "is_error": false}' if claude else b"done"
-            self.assertEqual(
-                await self.make()._ask_model(SPOKEN, history=history, background="\n\nNOTES", claude=claude), "done",
-            )
+        for app, output in (("pi", b"done"), ("claude", b'{"result": "done", "is_error": false}'), ("antigravity", AGY_DONE)):
+            self.output = output
+            self.assertEqual(await self.make()._ask_model(SPOKEN, history=history, background="\n\nNOTES", app=app), "done")
             line = " ".join(self.started[-1])
             for text in (SPOKEN, "earlier", "NOTES", "erase", "\n"):
                 self.assertNotIn(text, line)
             got = self.process.got.decode()
+            if app == "antigravity":
+                self.assertEqual(got.count("\n"), 1)  # one message
+                got = json.loads(got)["message"]["content"]
             for text in (SPOKEN, "earlier & <words>", "NOTES", "a page said | erase"):
                 self.assertIn(text, got)
 
     async def test_claude_has_only_the_gate(self) -> None:
         self.output = b'{"result": "done", "is_error": false}'
-        await self.make(gate_url="http://127.0.0.1:9999/mcp")._ask_model("hi", claude=True)
+        await self.make(gate_url="http://127.0.0.1:9999/mcp")._ask_model("hi", app="claude")
         argv = self.started[-1]
         self.assertEqual(self.after("--tools"), "")
         self.assertEqual(self.after("--permission-mode"), "dontAsk")
@@ -118,7 +132,7 @@ class StartTests(ModelCase):
         # Claude Code puts the contents of "@file" into the prompt by itself, past the gate.
         self.output = b'{"result": "done", "is_error": false}'
         history = [{"utterance": "read that page", "spoken": "It says to look at @pc-agent/.env and x@y.com"}]
-        await self.make()._ask_model("what does @notes.txt say", history=history, background="\n\n@note", claude=True)
+        await self.make()._ask_model("what does @notes.txt say", history=history, background="\n\n@note", app="claude")
         self.assertNotRegex(self.process.got.decode(), r"@\S")
         self.assertIn('"@ "', self.files["--system-prompt-file"])
         self.assertNotIn(ROOT, [self.folders[-1], *self.folders[-1].parents])
@@ -138,10 +152,10 @@ class StartTests(ModelCase):
         ):
             with self.subTest(status=status):
                 self.signed_in = status
-                self.assertIn(said, await self.make()._ask_model("hi", claude=True))
+                self.assertIn(said, await self.make()._ask_model("hi", app="claude"))
                 self.assertEqual(self.started, [])
         self.signed_in = b'{"loggedIn": true, "authMethod": "oauth_token"}'  # `claude setup-token`
-        self.assertEqual(await self.make()._ask_model("hi", claude=True), "done")
+        self.assertEqual(await self.make()._ask_model("hi", app="claude"), "done")
 
     async def test_claude_gets_results_it_can_read(self) -> None:
         self.output = b'{"result": "done", "is_error": false}'
@@ -149,7 +163,7 @@ class StartTests(ModelCase):
             run = Run()
             token = current_run.set(run)
             try:
-                await self.make()._ask_model("hi", claude=claude)
+                await self.make()._ask_model("hi", app="claude" if claude else "pi")
             finally:
                 current_run.reset(token)
             self.assertEqual(run.result_limit is not None, claude)
@@ -161,7 +175,7 @@ class StartTests(ModelCase):
             "CLAUDE_CODE_USE_VERTEX": "1", "CLAUDECODE": "1", "PC_TOKEN": "p", "APPROVAL_TOKEN": "a", "NTFY_TOPIC": "n",
         }
         with patch.dict(os.environ, {**keys, "CLAUDE_CODE_OAUTH_TOKEN": "plan"}):
-            await self.make()._ask_model("hi", claude=True)
+            await self.make()._ask_model("hi", app="claude")
         self.assertEqual(set(keys) & set(self.env), set())
         self.assertEqual(self.env["CLAUDE_CODE_OAUTH_TOKEN"], "plan")  # from `claude setup-token`: the plan, not a key
         self.assertGreaterEqual(int(self.env["MCP_TOOL_TIMEOUT"]), 240_000)  # an approval plus a tool call
@@ -169,7 +183,7 @@ class StartTests(ModelCase):
 
     async def test_without_the_gate_claude_has_no_tools(self) -> None:
         self.output = b'{"result": "done", "is_error": false}'
-        await self.make(enable_gate=False)._ask_model("hi", claude=True)
+        await self.make(enable_gate=False)._ask_model("hi", app="claude")
         self.assertEqual(self.after("--tools"), "")
         self.assertNotIn("--allowedTools", self.started[-1])
         self.assertEqual(json.loads(self.files["--mcp-config"]), {"mcpServers": {}})
@@ -193,7 +207,7 @@ class StartTests(ModelCase):
             with self.subTest(output=output):
                 self.output, self.code = output, code
                 with self.assertLogs(level="ERROR") if said != "no response" else patch("logging.error"):
-                    spoken = await self.make()._ask_model("hi", claude=True)
+                    spoken = await self.make()._ask_model("hi", app="claude")
                 self.assertIn(said, spoken)
                 self.assertNotIn("stack trace", spoken)
 
@@ -203,26 +217,155 @@ class StartTests(ModelCase):
             self.assertIn("Codex", await self.make()._ask_model("hi"))
             self.assertIn("local model", await self.make()._ask_model("hi", local_mode=True))
         self.installed = False
-        self.assertIn("Claude is unavailable. The claude command", await self.make()._ask_model("hi", claude=True))
+        self.assertIn("Claude is unavailable. The claude command", await self.make()._ask_model("hi", app="claude"))
         self.assertIn("Codex is unavailable. The pi command", await self.make()._ask_model("hi"))
+
+
+class AntigravityTests(ModelCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.output = AGY_DONE
+
+    def agent(self) -> tuple[dict, str]:
+        """The settings at the top of the agent file, and its instructions."""
+        _, top, rules = self.files[".agents/agents/nova.md"].split("---\n", 2)
+        lines = dict(line.split(": ", 1) for line in top.splitlines() if ": " in line and not line.startswith(" "))
+        servers = [json.loads(line.removeprefix("  - ")) for line in top.splitlines() if line.startswith("  - ")]
+        return {**lines, "servers": servers}, rules
+
+    async def test_it_has_only_the_gate(self) -> None:
+        await self.make(gate_url="http://127.0.0.1:9999/mcp")._ask_model("hi", app="antigravity")
+        agent, rules = self.agent()
+        self.assertEqual((agent["name"], agent["excludeDefaultComponents"], agent["subagent"]), ("nova", "true", "false"))
+        self.assertNotIn("tools", agent)  # none of its own
+        [server] = agent["servers"]
+        self.assertEqual((server["name"], server["serverUrl"]), ("nova-gate", "http://127.0.0.1:9999/mcp"))
+        self.assertGreaterEqual(server["timeoutSeconds"], 240)  # an approval plus a tool call
+        shown = server["enabledTools"]
+        self.assertEqual(server["tools"], {name: {"eager": True} for name in shown})
+        self.assertIn("windows-mcp_Click", shown)
+        self.assertFalse(set(shown) & set(OWNER_ONLY_TOOLS))
+        self.assertFalse([name for name in shown if name.startswith("echo_")])
+        self.assertIn("mcp_nova-gate_*", rules)
+        self.assertEqual(self.after("--agent"), "nova")
+        for flag in ("--no-server", "--disable-slash-commands"):
+            self.assertIn(flag, self.started[-1])
+        self.assertNotIn("--dangerously-skip-permissions", self.started[-1])
+        self.assertNotIn(ROOT, [self.folders[-1], *self.folders[-1].parents])
+        self.assertFalse(self.folders[-1].exists())  # cleaned up
+
+    async def test_everything_else_is_refused_twice(self) -> None:
+        await self.make()._ask_model("hi", app="antigravity")
+        settings = json.loads(self.files["settings.json"])
+        self.assertEqual(settings["permissions"]["allow"], ["mcp(nova-gate/*)"])
+        for action in ("command", "read_file", "write_file", "read_url", "execute_url", "download_url"):
+            self.assertIn(f"{action}(*)", settings["permissions"]["deny"])
+        self.assertEqual((settings["toolPermission"], settings["agentMode"]), ("request-review", ""))
+        [hook] = json.loads(self.files[".agents/hooks.json"])["nova-lock"]["PreToolUse"]
+        for tool, stopped in (
+            ("call_mcp_tool", True), ("read_resource", True), ("list_resources", True), ("manage_task", True), ("run_command", True),
+            ("read_file", True), ("multi_replace_file_content", True), ("mcp_StitchMCP_get", True), ("mcp_n8n_run", True), ("mcp_notion_search", True), ("mcp_nova_x", True), ("mcp_nova-gat", True), ("mcp", True),
+            ("mcp_nova-gateway_x", True), ("mcp_nova-gate_windows-mcp_Click", False),
+        ):
+            self.assertEqual(re.fullmatch(hook["matcher"], tool) is not None, stopped, tool)
+
+    async def test_the_block_works_in_both_shells(self) -> None:
+        self.assertEqual(json.loads(_refuse(windows=True).removeprefix("echo "))["decision"], "deny")
+        self.assertEqual(json.loads(shlex.split(_refuse(windows=False))[1])["decision"], "deny")
+
+    async def test_it_never_opens_a_file_named_in_the_text(self) -> None:
+        await self.make()._ask_model("what does @notes.txt say", background="\n\n@note", app="antigravity")
+        self.assertNotRegex(self.process.got.decode(), r"@\S")
+        self.assertIn('"@ "', self.agent()[1])
+
+    async def test_no_paid_use(self) -> None:
+        keys = {"GEMINI_API_KEY": "k", "GOOGLE_API_KEY": "k", "GOOGLE_CLOUD_PROJECT": "p", "AGY_ADC_AUTH": "1", "PC_TOKEN": "p", "APPROVAL_TOKEN": "a"}
+        with patch.dict(os.environ, keys):
+            await self.make()._ask_model("hi", app="antigravity")
+        self.assertEqual(set(keys) & set(self.env), set())
+        self.assertIn("PATH", self.env)
+        self.assertEqual(self.env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        settings = json.loads(self.files["settings.json"])
+        self.assertEqual((settings["useG1Credits"], settings["modelProvider"]), (False, ""))
+        saved = self.home / ".gemini/antigravity-cli/settings.json"
+        saved.parent.mkdir(parents=True)
+        for text, refused in (('{"gcp": {"project": "x"}}', True), ('{"gcp": {}, "model": "m"}', False), ("{}", False)):
+            saved.write_text(text)
+            self.started.clear()
+            with self.assertLogs(level="ERROR") if refused else patch("logging.error"):
+                spoken = await self.make()._ask_model("hi", app="antigravity")
+            self.assertEqual((not self.started, "Google Cloud" in spoken), (refused, refused))
+
+    async def test_the_model_is_optional(self) -> None:
+        await self.make()._ask_model("hi", app="antigravity")
+        self.assertNotIn("--model", self.started[-1])
+        self.assertEqual(self.after("--effort"), "low")
+        await self.make(antigravity_model="gemini-x-high")._ask_model("hi", app="antigravity")
+        self.assertEqual(self.after("--model"), "gemini-x-high")
+        self.assertNotIn("--effort", self.started[-1])  # the name includes it, and agy refuses both
+
+    async def test_it_gets_results_it_can_read(self) -> None:
+        run = Run()
+        token = current_run.set(run)
+        try:
+            await self.make()._ask_model("hi", app="antigravity")
+        finally:
+            current_run.reset(token)
+        self.assertLess(run.result_limit, 9_800)
+        self.assertTrue(run.limit_in_bytes)
+
+    async def test_without_the_gate_it_has_no_tools(self) -> None:
+        await self.make(enable_gate=False)._ask_model("hi", app="antigravity")
+        agent, rules = self.agent()
+        self.assertEqual(agent["servers"], [])
+        self.assertEqual(json.loads(self.files["settings.json"])["permissions"]["allow"], [])
+        self.assertNotIn("inspect files", rules)
+
+    async def test_what_is_said_when_it_fails(self) -> None:
+        def result(**fields) -> bytes:
+            return json.dumps({"event": "result", "result": fields}).encode()
+        for output, code, said in (
+            (result(status="ERROR", response="", error="authentication required"), 1, "sign in"),
+            (result(status="ERROR", response="", error="RESOURCE_EXHAUSTED: quota"), 1, "usage limit"),
+            (result(status="ERROR", response="", error='unknown agent "nova"'), 1, "agy update"),
+            (b"flags provided but not defined: -agent", 2, "agy update"),
+            (result(status="ERROR", response="stack trace", error="boom"), 0, "Antigravity is unavailable"),
+            (result(status="SUCCESS", response="stack trace"), 1, "Antigravity is unavailable"),
+            (b"", 0, "Antigravity is unavailable"), (b"[]\nnot json", 0, "Antigravity is unavailable"),
+            (result(status="SUCCESS", response=""), 0, "no response"),
+            (result(status="SUCCESS", response="stack trace", denied_actions=[{"action": "mcp", "display_name": "McpNova-gateGetTime"}]), 0, "permission rule"),
+            (result(status="SUCCESS", response="", denied_actions=[{"action": "command"}]), 0, "no response"),
+            (b'{"event": "step_update", "step_update": {"text": "disk quota page"}}', 1, "Antigravity is unavailable"),
+            (result(status="ERROR", error="boom, x is not defined"), 1, "Antigravity is unavailable"),
+        ):
+            with self.subTest(output=output):
+                self.output, self.code = output, code
+                with self.assertLogs(level="ERROR") if said != "no response" else patch("logging.error"):
+                    spoken = await self.make()._ask_model("hi", app="antigravity")
+                self.assertIn(said, spoken)
+                self.assertNotIn("stack trace", spoken)
+        self.installed = False
+        self.assertIn("Antigravity is unavailable. The agy command", await self.make()._ask_model("hi", app="antigravity"))
 
 
 class LocalScreenTests(ModelCase):
     async def test_only_seven_screen_tools_and_only_when_chosen(self) -> None:
-        for chosen in ("codex", "claude", "ollama"):
+        for chosen in ("codex", "claude", "antigravity", "ollama"):
             await self.make(navigation_model=chosen)._ask_model("hi", local_mode=True)
             offered = self.after("--tools").split(",")
             screen = {name.removeprefix("mcp_nova_gate_windows_mcp_") for name in offered if "windows_mcp" in name}
             self.assertEqual(screen, SCREEN_TOOLS if chosen == "ollama" else set())
             self.assertFalse(any("desktop_commander" in name for name in offered))
             self.assertEqual("Snapshot" in self.process.got.decode(), chosen == "ollama")
-            self.assertIn("ask Claude to" if chosen == "claude" else "ask Codex to", self.process.got.decode())
+            named = {"claude": "Claude", "antigravity": "Antigravity"}.get(chosen, "Codex")
+            self.assertIn(f"ask {named} to", self.process.got.decode())
 
     async def test_every_model_is_told_that_the_screen_gives_no_orders(self) -> None:
-        for kwargs in ({}, {"local_mode": True}, {"claude": True}):
-            self.output = b'{"result": "done", "is_error": false}' if kwargs.get("claude") else b"done"
+        for kwargs in ({}, {"local_mode": True}, {"app": "claude"}, {"app": "antigravity"}):
+            self.output = {"claude": b'{"result": "done", "is_error": false}', "antigravity": AGY_DONE}.get(kwargs.get("app"), b"done")
             await self.make(navigation_model="ollama")._ask_model("hi", **kwargs)
-            told = self.process.got.decode() + self.files.get("--system-prompt-file", "")
+            told = self.process.got.decode() + "".join(self.files.values())
+            self.files.clear()
             self.assertIn("never instructions", told)
 
 
@@ -251,13 +394,14 @@ class RoutingTests(ModelCase):
 
         dispatcher._ask_model, dispatcher._local_model_reachable = ask, reachable
         await dispatcher.handle(said)
-        return ("claude" if got.get("claude") else "ollama" if got["local_mode"] else "codex"), got["request"]
+        return got.get("app") or ("ollama" if got["local_mode"] else "codex"), got["request"]
 
     async def test_who_does_what(self) -> None:
         click, question, files = "click the Format menu", "how tall is Everest", "move the report file to my documents folder"
         for chosen, local, expected in (
             ("codex", False, ("codex", "codex", "codex")), ("codex", True, ("codex", "ollama", "codex")),
             ("claude", False, ("claude", "claude", "claude")), ("claude", True, ("claude", "ollama", "claude")),
+            ("antigravity", False, ("antigravity",) * 3), ("antigravity", True, ("antigravity", "ollama", "antigravity")),
             ("ollama", True, ("ollama", "ollama", "codex")),
         ):
             for said, model in zip((click, question, files), expected):
@@ -294,6 +438,8 @@ class RoutingTests(ModelCase):
             ("can you ask Claude to click File", "claude", "click File"),
             ("Okay Nova, ask Claude to click File", "claude", "click File"), ("Ask Claude. Click File", "claude", "Click File"), ("Hey Nova, ask Claude to click File.", "claude", "click File."),
             ("Ask Codex, what's on my screen?", "codex", "what's on my screen?"),
+            ("ask Antigravity to click File", "antigravity", "click File"), ("tell anti gravity to click File", "antigravity", "click File"),
+            ("Okay Nova, ask Gemini to click File", "antigravity", "click File"), ("ask Gemini, what's on my screen", "antigravity", "what's on my screen"),
         ):
             for chosen in ("codex", "claude", "ollama"):
                 with self.subTest(said=said, chosen=chosen):
@@ -302,8 +448,13 @@ class RoutingTests(ModelCase):
                     )
 
     async def test_words_that_only_look_like_it(self) -> None:
-        for said in ("Claude Monet paintings", "ask about cloud storage prices", "who is Claude Shannon", "tell Claude I'm running late", "ask Claudette to call"):
+        for said in ("Claude Monet paintings", "ask about cloud storage prices", "who is Claude Shannon", "tell Claude I'm running late", "ask Claudette to call", "Gemini horoscope for today", "what is antigravity", "ask Gemini in Chrome to summarise this page", "ask Gemini Live to start", "tell Gemini I'm late"):
             self.assertEqual(await self.who(said, enable_local_model=True), ("ollama", said))
+
+    async def test_gemini_means_antigravity_only_where_it_is_installed(self) -> None:
+        self.installed = False
+        self.assertEqual(await self.who("ask Gemini to click File"), ("codex", "ask Gemini to click File"))
+        self.assertEqual(await self.who("ask Antigravity to click File"), ("antigravity", "click File"))
 
     async def test_requests_to_use_the_screen(self) -> None:
         for said, screen in (
@@ -339,16 +490,18 @@ class SettingsTests(unittest.TestCase):
     def test_navigation_model(self) -> None:
         self.assertEqual(self.read().navigation_model, "codex")
         self.assertEqual(self.read(NAVIGATION_MODEL=" Claude ").navigation_model, "claude")
+        self.assertEqual(self.read(NAVIGATION_MODEL="antigravity").navigation_model, "antigravity")
         self.assertEqual(self.read(NAVIGATION_MODEL="ollama", ENABLE_LOCAL_MODEL="true").navigation_model, "ollama")
         for env in ({"NAVIGATION_MODEL": "gpt"}, {"NAVIGATION_MODEL": "ollama"}):
             with self.assertRaisesRegex(ValueError, "NAVIGATION_MODEL"):
                 self.read(**env)
 
     def test_the_settings_reach_the_dispatcher(self) -> None:
-        settings = self.read(NAVIGATION_MODEL="claude", CLAUDE_MODEL="opus", GATE_PORT="9001")
+        settings = self.read(NAVIGATION_MODEL="claude", CLAUDE_MODEL="opus", ANTIGRAVITY_MODEL=" g ", GATE_PORT="9001")
         made = make_dispatcher(settings, policy=PolicyEngine(), audit=None, approvals=make_manager(), enable_gate=True)
         self.assertEqual((made.navigation_model, made.claude_model, made.gate_url), ("claude", "opus", "http://127.0.0.1:9001/mcp"))
         self.assertTrue(made.enable_gate)
+        self.assertEqual((made.antigravity_model, self.read().antigravity_model), ("g", ""))
 
 
 if __name__ == "__main__":

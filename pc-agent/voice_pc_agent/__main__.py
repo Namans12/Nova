@@ -68,6 +68,7 @@ def make_dispatcher(settings: Settings, **parts) -> Dispatcher:
         local_model_provider=settings.local_model_provider,
         local_model=settings.local_model,
         navigation_model=settings.navigation_model, claude_model=settings.claude_model,
+        antigravity_model=settings.antigravity_model,
         gate_url=f"http://{settings.gate_host}:{settings.gate_port}/mcp",
         enable_codex_echo_tools=settings.enable_codex_echo_tools,
         **parts,

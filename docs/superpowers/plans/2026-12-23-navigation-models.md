@@ -24,7 +24,7 @@
 
 **Not chosen:** signing in to Claude inside Pi (Anthropic doesn't allow other tools to use a Claude plan login), and choosing the model automatically per request (hard to predict, and a wrong guess costs a whole turn).
 
-**Not in this change:** Antigravity.
+**Not in this change:** Antigravity. Added on 2026-12-24, see `logs.md` and SECURITY.md.
 
 ## Tasks
 

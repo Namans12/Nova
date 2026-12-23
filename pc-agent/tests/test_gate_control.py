@@ -93,7 +93,7 @@ class GateControlTests(unittest.IsolatedAsyncioTestCase):
             return ToolResult(content=[TextContent(type="text", text=value)], structured_content={"result": value})
         for name, result in (
             ("quotes", text('{"a": "b\\\\"}\n' * 9000)), ("plain", text("x" * 90000)),
-            ("half", text("x" * 45000 + '"' * 45000)),
+            ("hindi", text("न" * 50000)), ("half", text("x" * 45000 + '"' * 45000)),
             ("map", ToolResult(structured_content={f"key {i}": i for i in range(9000)})),
             ("rows", ToolResult(structured_content={"count": 9000, "rows": [{"id": i, "ok": True} for i in range(9000)], "last": "z"})),
         ):
@@ -103,6 +103,8 @@ class GateControlTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(max(sizes), 46_000)
                 self.assertGreater(max(sizes), 30_000)
                 self.assertIn("NOVA left out the rest", cut.content[-1].text)
+                small = _shorten(result, 9_000, in_bytes=True)
+                self.assertLess(max(len(json.dumps(form, ensure_ascii=False).encode()) for form in ([part.text for part in small.content], small.structured_content)), 9_600)
                 if name == "rows":
                     self.assertEqual(set(cut.structured_content), {"count", "rows", "last"})  # its schema may need them
 

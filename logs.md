@@ -915,3 +915,22 @@ An independent review then found ten defects, all fixed with a test each. The ma
 - **Nothing here has run on Windows or with a real Ollama model.** `docs/windows-checklist-navigation.md` covers both.
 - Ollama gives models 4,096 tokens on graphics cards under 24 GB, and NOVA's rules and tools fill most of that. `OLLAMA_CONTEXT_LENGTH=16384` is needed.
 - Antigravity isn't connected.
+
+---
+
+## 2026-12-24 — Navigation: Antigravity (Gemini) can use the screen too
+**Author:** Claude
+**Task:** the owner asked for Antigravity next to Codex, Claude and Ollama, without API keys
+**Changed:**
+- `models.py`: how Antigravity is started, and what to say when it fails. `dispatcher.py`: `NAVIGATION_MODEL=antigravity`, "ask Antigravity to ..." and "ask Gemini to ...".
+- `gate/middleware.py`, `run_control.py`: a model's limit on results can be in bytes. Antigravity drops the middle of a result over about 10,000 bytes, so NOVA cuts at 9,000 and says so.
+- `.env.example`: `ANTIGRAVITY_MODEL` (default blank, the model chosen in Antigravity).
+- `docs/windows-checklist-navigation.md`: Antigravity steps, and Ollama models for the owner's 4 GB card instead of `qwen3:8b`, which is too big for it.
+
+**Why:** `agy` has no single switch that removes its own tools and the owner's other connectors. With only settings to deny them, a broad permission saved in Antigravity still let it call another connector past the gate. An agent file that lists only the gate closes that, with a hook and deny rules behind it (see SECURITY.md).
+**Verified:** Unit tests on macOS. The real `agy` 1.6.3 on the owner's plan, behind the real gate with a pretend screen: a task of several steps, Stop, and attempts to read files, run a command, open `@file` and reach another connector, with a broad saved permission simulated. Separately, a tool call that took 200 seconds, and results of 45,000 and 200,000 characters. An independent review found no way around the lock and five other defects, all fixed with tests: setting `ANTIGRAVITY_MODEL` made most requests fail, "ask Gemini in Chrome to ..." went to Antigravity, a saved permission rule that blocks NOVA's tools looked like an empty answer, words on a web page could be taken for the reason of a failure, and the hook missed connectors whose names start with "no". Those fixes have not been reviewed again.
+**Open issues / follow-ups:**
+- **Nothing here has run on Windows.**
+- If the internet drops while Antigravity starts, it turns connectors off, including NOVA's gate, and answers that it can't use the screen. Asking again works.
+- About 9 KB of a screen is not much for crowded web pages.
+- Antigravity saves every request and result in the owner's user folder, starts the owner's other connectors each time, and updates itself when used outside NOVA, so a later version may behave differently.
