@@ -1,7 +1,7 @@
 {
   "settings": {
     "toolPrefix": "mcp",
-    "requestTimeoutMs": 30000,
+    "requestTimeoutMs": 300000,
     "maxRetries": 5
   },
   "mcpServers": {

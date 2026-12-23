@@ -13,7 +13,7 @@ runtime, no new subprocess to supervise, and no Node 24/pnpm install.
 Two trigger kinds:
   - "schedule": a cron expression (croniter), polled by TriggerScheduler.
   - "webhook":  a per-trigger random token. Firing happens from
-    __main__.py's _handle_message(), reached via the Worker's own /trigger
+    __main__.py's RelayMessages, reached via the Worker's own /trigger
     route over the SAME authenticated WebSocket relay used for commands and
     approvals (worker/src/index.ts) -- already public, already reachable
     from a phone, with no new tunnel/VPN/port-forward needed.
@@ -278,7 +278,7 @@ class TriggerStore:
         return trigger
 
 
-async def fire_trigger(dispatcher, speaker, trigger: Trigger, *, approvals=None, echo_device_name=None) -> None:
+async def fire_trigger(dispatcher, speaker, trigger: Trigger, *, approvals=None, echo_device_name=None) -> bool:
     """Dispatch a fired trigger's message through the exact same path a
     voice command takes -- same policy tiers, same audit log, same approval
     wait if the message needs one. Always sends an away-alert, unlike the
@@ -298,9 +298,13 @@ async def fire_trigger(dispatcher, speaker, trigger: Trigger, *, approvals=None,
     nobody answers the approval prompt, this behaves exactly like an
     unanswered approval anywhere else in NOVA: the dispatch reports denied,
     logged, spoken -- it does not raise or crash the scheduler.
+
+    Returns False if the owner stopped it.
     """
     try:
-        result = await dispatcher.handle(trigger.message, history=None)
+        result = await dispatcher.handle(trigger.message, history=None, say_now=speaker.say)
+        if result.category == "stopped":
+            return False  # the owner stopped it and has already been told
         await speaker.say(result.spoken)
         await send_away_alert(
             dispatcher.audit,
@@ -311,6 +315,7 @@ async def fire_trigger(dispatcher, speaker, trigger: Trigger, *, approvals=None,
         )
     except Exception:
         logging.exception("Trigger %r failed while dispatching", trigger.name)
+    return True
 
 
 class TriggerScheduler:
@@ -336,6 +341,7 @@ class TriggerScheduler:
             await asyncio.sleep(self._poll_interval_sec)
             now = datetime.now(timezone.utc)
             due = await self._store.due_schedule_triggers(now)
+            stopped = False
             for trigger in due:
                 # Mark fired BEFORE dispatching, not after: dispatching can
                 # itself take minutes (a slow Codex call, or a Tier-1
@@ -343,7 +349,10 @@ class TriggerScheduler:
                 # message is still running when the next poll tick happens
                 # can't be picked up and fired a second time concurrently.
                 await self._store.mark_fired(trigger.id, now, trigger.cron_expr)
-                await fire_trigger(
+                if stopped:
+                    logging.info("Skipping trigger %r, due when the owner said stop", trigger.name)
+                    continue
+                stopped = not await fire_trigger(
                     self._dispatcher, self._speaker, trigger,
                     approvals=self._approvals, echo_device_name=self._echo_device_name,
                 )

@@ -11,6 +11,7 @@ from fastmcp.server import create_proxy
 from ..approvals import ApprovalManager
 from ..audit import AuditLog
 from ..policy import PolicyEngine
+from ..run_control import RunControl
 from .middleware import PolicyGateMiddleware, UpstreamSessionSerializer
 
 _PC_AGENT_ROOT = Path(__file__).resolve().parents[2]
@@ -150,7 +151,8 @@ async def _connect_persistent_upstream_client(*, searxng_url: str) -> Client:
 
 
 def build_gate(
-    *, policy: PolicyEngine, audit: AuditLog, approvals: ApprovalManager, upstream_client: Client
+    *, policy: PolicyEngine, audit: AuditLog, approvals: ApprovalManager, upstream_client: Client,
+    control: RunControl, dry_run: bool = False,
 ) -> FastMCP:
     """Build NOVA's gate: a FastMCP server that proxies Desktop Commander's,
     Windows-MCP's, cogmem's, web search's (SearXNG + DuckDuckGo), and
@@ -172,6 +174,6 @@ def build_gate(
     # call for a two-minute approval tap) must sit outside the serializer, or
     # one pending approval would hold that upstream's lock and stall every
     # other call to it. See UpstreamSessionSerializer's docstring.
-    proxy.add_middleware(PolicyGateMiddleware(policy, audit, approvals))
-    proxy.add_middleware(UpstreamSessionSerializer())
+    proxy.add_middleware(PolicyGateMiddleware(policy, audit, approvals, control, dry_run=dry_run))
+    proxy.add_middleware(UpstreamSessionSerializer(control))
     return proxy

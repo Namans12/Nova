@@ -38,6 +38,9 @@ class _Audit:
 class _Approvals:
     configured = False
 
+    def waited_total(self) -> float:
+        return 0.0
+
 
 class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
     def make_dispatcher(self) -> Dispatcher:
@@ -58,7 +61,11 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
             calls.append({"request": request, **kwargs})
             return "local result"
 
+        async def reachable() -> bool:
+            return True
+
         dispatcher._ask_pi = fake_ask  # type: ignore[method-assign]
+        dispatcher._local_model_reachable = reachable  # type: ignore[method-assign]
         result = await dispatcher.handle("what's the weather")
 
         self.assertEqual(result.spoken, "local result")

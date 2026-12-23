@@ -845,3 +845,22 @@ My first real-gate test asserted on the tool's RETURN VALUE, but fastmcp *raises
 - The 3-action-in-one-utterance case (open + navigate + play, chained in a single breath) is unaddressed. The realistic guidance for the owner is to use the 2-turn conversational flow instead (this session's whole point) -- say the browser step, then say the play step as a separate follow-up -- since that path is now confirmed working end to end, including fast, once this fix is live.
 - This is the second dropped-verb case found tonight (first: "open" on the chrome+youtube path; now: "play" on the youtube_play path). It's plausible other verbs get dropped by Alexa's ASR/slot-filling in ways not yet observed; each one so far has needed its own bare-fallback regex added after being hit live, not predicted in advance.
 
+---
+
+## 2026-12-23 — Safety part 1: approvals that arrive, one queue, Stop, key and file rules, dry run
+**Author:** Claude
+**Task:** `docs/superpowers/specs/2026-12-23-safety-and-memory-design.md`, sections 1.1, 1.2, 1.4, 1.5
+**Changed:**
+- `__main__.py`: `RelayMessages` replaces `_handle_message`; the receive loop no longer waits for commands.
+- New `runner.py` (one command at a time, Stop), `run_control.py` (which command the gate may act for), `process_tree.py`, `hotkey.py`.
+- `gate/middleware.py`: refuses calls whose command has ended; 120 s limit per call; dry run.
+- `policy.py`: keys, line breaks, secret files, read-only list. `dispatcher.py`: approval waits no longer count towards the run limit; Pi's own file tools are not offered with the gate on.
+- `.pi/mcp.json` `requestTimeoutMs` 30000 -> 300000; `pi-mcp-extension` pinned to 1.5.0. New dependency: `psutil`.
+
+**Why:** Phone approvals could not work for Alexa commands: the approval arrives on the relay socket, and the loop reading that socket was waiting for the command that needed it. On every channel, Pi also gave up on a gate call after 30 s while NOVA waited 120 s for the tap.
+**Verified:** The Alexa case was reproduced against the old code (`timeout`) and is now a test (`test_relay.py`). All unit tests pass on macOS with Python 3.14. The real gate was also run over HTTP with stand-in tools: approve, late tap, cut-off and the call after a cut-off.
+An independent review then found ten defects, all fixed with a test each. The main ones: a content search could still print `.env`, `enter+shift` pressed Enter without asking, the wake word could obey NOVA's own "Stopped.", and Stop could reopen the gate before knowing that Pi had ended.
+**Open issues / follow-ups:**
+- **Nothing here has run on Windows.** The hotkey, ending the `pi.CMD` tree and the installed extension version are on `docs/windows-checklist-part-1.md`.
+- The gate now refuses calls when no NOVA command is running, so Pi started by hand in this folder can no longer use the gate's tools.
+- Next: the click check (1.3), then memory (Part 2).

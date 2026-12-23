@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import httpx
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from .actions_server import (
 )
 from .audit import AuditLog
 from .command_recipes import CommandRecipeStore, is_cacheable_recipe
+from .config import RUN_LIMIT_SEC
 from .policy import (
     COGMEM_PREFIX,
     DUCKDUCKGO_PREFIX,
@@ -29,9 +31,19 @@ from .policy import (
     Decision,
     PolicyEngine,
     SEARXNG_PREFIX,
+    is_read_only,
+    started_label,
 )
+from .process_tree import kill_tree
+from .run_control import current_run
 
 _PI_MAX_TOOL_NAME_LEN = 64
+_READ_ONLY_RUN_LIMIT_SEC = 75.0  # with the gate off, Pi can only read files
+
+
+def _command_id() -> str | None:
+    run = current_run.get()
+    return run.id if run is not None else None
 
 # Local Qwen is deliberately not given the coding/file/process tool surface.
 # It can handle quick desktop actions, current-information search, and NOVA
@@ -194,7 +206,6 @@ class Dispatcher:
         audit: AuditLog,
         approvals: ApprovalManager,
         enable_gate: bool = False,
-        approval_timeout_sec: float = 120.0,
         pi_provider: str = "openai-codex",
         pi_model: str = "",
         enable_local_model: bool = False,
@@ -202,6 +213,7 @@ class Dispatcher:
         local_model: str = "qwen3:4b-instruct",
         enable_codex_echo_tools: bool = False,
         recipe_store: CommandRecipeStore | None = None,
+        dry_run: bool = False,
     ) -> None:
         self.workspace = workspace
         self.enable_pi_agent = enable_pi_agent
@@ -209,7 +221,9 @@ class Dispatcher:
         self.audit = audit
         self.approvals = approvals
         self.enable_gate = enable_gate
-        self.approval_timeout_sec = approval_timeout_sec
+        # Set when a model process could not be confirmed gone. The runner then
+        # keeps the gate shut, since that process may still be calling it.
+        self.process_stuck = False
         # Which model Pi actually calls -- see PI_PROVIDER/PI_MODEL in
         # .env.example. pi_model empty means "let the provider pick its own
         # default" (no --model flag at all), same as before this was
@@ -227,6 +241,15 @@ class Dispatcher:
         # the Echo" requests working again.
         self.enable_codex_echo_tools = enable_codex_echo_tools
         self.recipe_store = recipe_store
+        self.dry_run = dry_run
+
+    def skips_queue(self, utterance: str) -> bool:
+        """Telling the time and locking the PC never wait behind another
+        command: neither uses the mouse, the keyboard or a model."""
+        if not (self.enable_pi_agent and self.enable_gate) or self._codex_prompt(utterance) is not None:
+            return False
+        spec = self._fast_action_spec(utterance)
+        return spec is not None and spec[0] in {"get_time", "lock"}
 
     async def handle(
         self,
@@ -293,6 +316,8 @@ class Dispatcher:
                     if replay.category == "cached_action":
                         await self.recipe_store.touch(recipe.key)
                         return replay
+                    if replay.category == "dry_run":
+                        return replay
                     await self.recipe_store.delete(recipe.key)
 
         # For a longer, clearly imperative request, make the one safe first
@@ -356,7 +381,8 @@ class Dispatcher:
         # something running that the follow-up window could mistake for a
         # new command.
         took_real_action = any(
-            row.id > watermark and row.action in ONGOING_ACTION_TOOLS for row in after
+            row.id > watermark and row.command_id == _command_id() and row.action in ONGOING_ACTION_TOOLS
+            for row in after
         )
         if preparation_result is not None:
             took_real_action = took_real_action or preparation_result.took_real_action
@@ -649,10 +675,16 @@ class Dispatcher:
             tier=policy_result.tier.value,
             decision=policy_result.decision.value,
             reason=policy_result.reason,
+            command_id=_command_id(),
         )
         if policy_result.decision is Decision.DENY:
             await self.audit.resolve(row_id, "denied")
             return DispatchResult("That action is not allowed from voice.", "denied")
+        if self.dry_run and not is_read_only(action_name, arguments):
+            await self.audit.resolve(row_id, "dry_run")
+            details = ", ".join(str(value) for value in arguments.values())
+            what = action_name.removeprefix(NOVA_ACTIONS_PREFIX).replace("_", " ")
+            return DispatchResult(f"Dry run: would have run {what}{f' for {details}' if details else ''}.", "dry_run")
         if policy_result.decision is Decision.ASK:
             if not self.approvals.configured:
                 await self.audit.resolve(row_id, "denied_no_approval_transport")
@@ -662,6 +694,9 @@ class Dispatcher:
                 await self.audit.resolve(row_id, f"not_approved:{outcome.reason}")
                 return DispatchResult("Approval was denied or timed out.", "denied")
 
+        run = current_run.get()
+        if run is not None:
+            run.note_started(started_label(action_name, arguments))
         try:
             action = action_name.removeprefix(NOVA_ACTIONS_PREFIX)
             if action == "launch_app":
@@ -761,7 +796,7 @@ class Dispatcher:
         result = self.policy.evaluate(action)
         row_id = await self.audit.record(
             utterance=utterance, action=action, tier=result.tier.value,
-            decision=result.decision.value, reason=result.reason,
+            decision=result.decision.value, reason=result.reason, command_id=_command_id(),
         )
 
         if result.decision is Decision.ALLOW:
@@ -799,12 +834,12 @@ class Dispatcher:
         local_mode: bool = False,
     ) -> str:
         if self.enable_gate:
-            # Real device control (task #11): Pi's own built-in bash/write/
-            # edit stay OUT of --tools below on purpose -- those bypass the
-            # gate entirely, since they're Pi's own direct filesystem/shell
-            # access, not MCP calls. Only read/grep/find/ls (Pi's built-ins,
-            # already safe) plus the mcp_nova_gate_* tools (every one of
-            # which passes through PolicyGateMiddleware -- gate/middleware.py
+            # Real device control (task #11): none of Pi's own built-in tools
+            # are in --tools below, on purpose -- they bypass the gate
+            # entirely, since they're Pi's own direct filesystem/shell access,
+            # not MCP calls. That includes the read-only read/grep/find/ls,
+            # which would otherwise open a .env file the policy denies. Only
+            # the mcp_nova_gate_* tools (every one of which passes through PolicyGateMiddleware -- gate/middleware.py
             # -- before it can touch anything) are enabled. --approve trusts
             # the project-local .pi/settings.json and .pi/mcp.json that
             # register the extension and point it at the gate; without it
@@ -820,8 +855,8 @@ class Dispatcher:
                 offered = tuple(name for name in offered if not name.startswith(ECHO_PREFIX))
             gate_tools = ",".join(_pi_visible_tool_name(name) for name in offered)
             policy = (
-                "You are responding to a spoken request. Work only in the supplied workspace. "
-                "Use your read/grep/find/ls tools or the mcp_nova_gate_* tools to actually "
+                "You are responding to a spoken request. Work only in the workspace, "
+                f"{self.workspace}. Use the mcp_nova_gate_* tools to actually "
                 "complete the request -- reading, writing, editing, and running processes are "
                 "all available through the gate tools and will pause for a human's approval "
                 "when needed; proceed normally rather than declining upfront. "
@@ -846,14 +881,13 @@ class Dispatcher:
                 "a folder in File Explorer (open_folder, takes Downloads/Documents/Desktop/"
                 "Pictures/Music/Videos or any real path). Use those directly instead of reaching "
                 "for a general shell command, process launch, or UI-automation tool (clicking, "
-                "typing) -- those always need a separate approval for every single click or "
-                "keystroke, which is slower and needs several approvals for something this "
-                "well-defined. For "
+                "typing) -- those are slower and less reliable, and launching a process or "
+                "pressing Enter needs an approval. For "
                 "other general knowledge or live information (weather, news, facts), use a "
                 "web-search tool instead of running a shell command to look it up, since search "
                 "never needs approval and a process launch always does. Only reach for an "
                 "approval-requiring tool when the task genuinely requires taking an action none "
-                "of the above covers (writing a file, running a build, clicking something), not "
+                "of the above covers (writing a file, running a build, sending something), not "
                 "just answering a question or opening something by name. "
                 "For a web-search request, actually call a search tool (prefer DuckDuckGo if "
                 "SearXNG is unavailable), use the returned titles/snippets, and summarize the "
@@ -879,16 +913,8 @@ class Dispatcher:
                     "those capabilities, tell the user to say 'ask Codex to ...'. "
                 )
             policy += "Request: "
-            if local_mode:
-                # Keep the local model on the explicitly allowlisted NOVA/MCP surface.
-                extra_args = ["--approve", "--tools", gate_tools]
-            else:
-                extra_args = ["--approve", "--tools", f"read,grep,find,ls,{gate_tools}"]
-            # A tier-1 call inside this Pi run may sit waiting on a human's
-            # approval tap for up to approval_timeout_sec; Pi's own process
-            # must be allowed to outlive that wait with real margin, or it
-            # gets killed mid-approval and the tap arrives too late to matter.
-            timeout = max(75.0, self.approval_timeout_sec + 30.0)
+            extra_args = ["--approve", "--tools", gate_tools]
+            timeout = RUN_LIMIT_SEC
         else:
             policy = (
                 "You are responding to a spoken request. Work only in the supplied workspace. "
@@ -897,7 +923,7 @@ class Dispatcher:
                 "Give a concise, spoken-friendly answer under 90 words. Request: "
             )
             extra_args = ["--no-extensions", "--tools", "read,grep,find,ls"]
-            timeout = 75.0
+            timeout = _READ_ONLY_RUN_LIMIT_SEC
 
         # asyncio.create_subprocess_exec on Windows calls CreateProcess
         # directly and does NOT do the shell's PATHEXT extension search --
@@ -977,7 +1003,7 @@ class Dispatcher:
         # otherwise every Codex request can flash a new black window even
         # though the parent task is hidden.
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        process = await asyncio.create_subprocess_exec(
+        launch = asyncio.ensure_future(asyncio.create_subprocess_exec(
             pi_executable,
             *provider_args,
             *model_args,
@@ -993,13 +1019,20 @@ class Dispatcher:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             creationflags=creationflags,
-        )
+        ))
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+            process = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            # Stopped while the process was starting: wait for it, so there is
+            # something to end.
+            await self._end_process(await launch)
+            raise
+        try:
+            stdout, stderr = await self._communicate(process, timeout)
         except TimeoutError:
-            process.kill()
-            await process.communicate()
             return "Codex did not finish in time."
+        finally:
+            await self._end_process(process)
         if process.returncode != 0:
             # The spoken message stays generic on purpose (never read a raw
             # stack trace aloud), but the real cause -- auth, an unreachable
@@ -1015,3 +1048,41 @@ class Dispatcher:
             return "Codex is unavailable. Check the Pi login on the computer."
         answer = " ".join(stdout.decode("utf-8", errors="replace").split())
         return answer[:600] if answer else "Codex returned no response."
+
+    async def _communicate(self, process, limit: float) -> tuple[bytes, bytes]:
+        """process.communicate() with a time limit that stands still while the
+        owner is deciding on an approval."""
+        started, waited_before = time.monotonic(), self.approvals.waited_total()
+        output = asyncio.ensure_future(process.communicate())
+        try:
+            while True:
+                waited = self.approvals.waited_total() - waited_before
+                remaining = limit - (time.monotonic() - started - waited)
+                if remaining <= 0:
+                    raise TimeoutError
+                done, _ = await asyncio.wait({output}, timeout=min(remaining, 0.5))
+                if done:
+                    return output.result()
+        finally:
+            output.cancel()
+
+    async def _end_process(self, process) -> None:
+        """Make sure Pi and everything it started are gone."""
+        if process.returncode is not None:
+            return
+        # Being cancelled here must not lose the answer: Stop reopens the gate
+        # unless it hears that something is still running.
+        ending = asyncio.create_task(asyncio.to_thread(kill_tree, process.pid))
+        cancelled = False
+        while not ending.done():
+            try:
+                await asyncio.wait({ending})
+            except asyncio.CancelledError:
+                cancelled = True
+        if ending.exception() is not None or not ending.result():
+            logging.error("Could not confirm that pi (process %s) ended", process.pid, exc_info=ending.exception())
+            self.process_stuck = True
+        if cancelled:
+            raise asyncio.CancelledError
+        if not self.process_stuck:
+            await process.wait()

@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     reason TEXT,
     outcome TEXT,
     created_at TEXT NOT NULL,
-    resolved_at TEXT
+    resolved_at TEXT,
+    command_id TEXT
 )
 """
 
@@ -33,6 +34,7 @@ class AuditRow:
     outcome: str | None
     created_at: str
     resolved_at: str | None
+    command_id: str | None = None  # run_control.Run.id; ties a tool call to the command that caused it
 
 
 class AuditLog:
@@ -50,16 +52,23 @@ class AuditLog:
         try:
             with connection:
                 connection.execute(_SCHEMA)
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(audit_log)")}
+                if "command_id" not in columns:  # a log from before this column existed
+                    connection.execute("ALTER TABLE audit_log ADD COLUMN command_id TEXT")
         finally:
             connection.close()
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path)
 
-    async def record(self, *, utterance: str, action: str, tier: int, decision: str, reason: str) -> int:
-        return await asyncio.to_thread(self._record_sync, utterance, action, tier, decision, reason)
+    async def record(
+        self, *, utterance: str, action: str, tier: int, decision: str, reason: str, command_id: str | None = None,
+    ) -> int:
+        return await asyncio.to_thread(self._record_sync, utterance, action, tier, decision, reason, command_id)
 
-    def _record_sync(self, utterance: str, action: str, tier: int, decision: str, reason: str) -> int:
+    def _record_sync(
+        self, utterance: str, action: str, tier: int, decision: str, reason: str, command_id: str | None,
+    ) -> int:
         # sqlite3.Connection's own context manager only commits/rolls back
         # the transaction on exit -- it does NOT close the connection. Not
         # closing it leaks a file handle per call, which is invisible on
@@ -72,9 +81,9 @@ class AuditLog:
         try:
             with connection:
                 cursor = connection.execute(
-                    "INSERT INTO audit_log (utterance, action, tier, decision, reason, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (utterance, action, tier, decision, reason, now),
+                    "INSERT INTO audit_log (utterance, action, tier, decision, reason, created_at, command_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (utterance, action, tier, decision, reason, now, command_id),
                 )
                 return int(cursor.lastrowid)
         finally:
@@ -103,7 +112,7 @@ class AuditLog:
         try:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "SELECT id, utterance, action, tier, decision, reason, outcome, created_at, resolved_at "
+                "SELECT id, utterance, action, tier, decision, reason, outcome, created_at, resolved_at, command_id "
                 "FROM audit_log ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()

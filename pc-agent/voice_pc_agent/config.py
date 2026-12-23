@@ -1,11 +1,45 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 from dotenv import load_dotenv
+
+# Time limits that have to nest, so the gate always answers before Pi gives up
+# on it. Phone approval is APPROVAL_TIMEOUT_SEC; Pi's side is
+# requestTimeoutMs in .pi/mcp.json.
+TOOL_CALL_LIMIT_SEC = 120.0  # one gate tool call, once approved
+RUN_LIMIT_SEC = 150.0  # one gated Pi run, not counting approval waits
+_PI_MCP_DEFAULT_TIMEOUT_MS = 30000  # pi-mcp-extension 1.5.0, src/config.ts
+
+
+def time_limit_problem(workspace: Path, approval_sec: float) -> str | None:
+    """Why the configured limits would break approvals, or None if they nest.
+
+    If Pi stops waiting first, the model is told a call failed while the gate
+    can still go on to run it."""
+    path = workspace / ".pi" / "mcp.json"
+    if not path.is_file():
+        path = Path.home() / ".pi" / "agent" / "mcp.json"  # what the extension falls back to
+    if not path.is_file():
+        return None  # Pi loads no gate tools from here, so there is nothing to outlast.
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        # Only the shared setting counts: the extension accepts a per-server
+        # requestTimeoutMs but never uses it (src/tool-bridge.ts).
+        client_sec = config.get("settings", {}).get("requestTimeoutMs", _PI_MCP_DEFAULT_TIMEOUT_MS) / 1000
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        return f"{path} could not be read ({error})"
+    needed = approval_sec + TOOL_CALL_LIMIT_SEC
+    if needed < client_sec:
+        return None
+    return (
+        f"requestTimeoutMs in {path} is {client_sec:.0f} s, but an approval ({approval_sec:.0f} s) plus a "
+        f"tool call ({TOOL_CALL_LIMIT_SEC:.0f} s) can take {needed:.0f} s"
+    )
 
 
 @dataclass(frozen=True)
@@ -28,6 +62,8 @@ class Settings:
     gate_host: str
     gate_port: int
     enable_gate: bool
+    stop_hotkey: str
+    dry_run: bool
     searxng_url: str
     enable_local_wake_word: bool
     wakeword_model_path: str
@@ -112,6 +148,12 @@ class Settings:
             # it should not come up silently just because someone ran
             # `python -m voice_pc_agent` without reading what changed.
             enable_gate=os.environ.get("ENABLE_GATE", "false").lower() == "true",
+            # Reads really happen; anything that would change something is
+            # only described and logged.
+            dry_run=os.environ.get("NOVA_DRY_RUN", "false").lower() == "true",
+            # Ends the current command from any window (runner.py). Blank
+            # turns it off.
+            stop_hotkey=os.environ.get("STOP_HOTKEY", "ctrl+alt+backspace").strip(),
             # Task #6: NOVA's own self-hosted SearXNG container (searxng/
             # docker-compose.yml), not a third-party API. Defaults to the
             # port that setup actually verified free and used (8080) so a

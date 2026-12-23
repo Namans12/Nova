@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -11,7 +12,7 @@ import httpx
 @dataclass(frozen=True)
 class ApprovalOutcome:
     approved: bool
-    reason: str  # "approved" | "denied" | "timeout" | "not_configured"
+    reason: str  # "approved" | "denied" | "timeout" | "not_configured" | "could_not_send" | deny_all()'s reason
 
 
 class ApprovalManager:
@@ -42,10 +43,23 @@ class ApprovalManager:
         self._worker_approve_url = worker_approve_url
         self._timeout_sec = timeout_sec
         self._pending: dict[str, asyncio.Future[ApprovalOutcome]] = {}
+        # Overlapping waits count once: this feeds the clock of the run that
+        # is paused for them (dispatcher.py), not a per-request statistic.
+        self._waited_sec = 0.0
+        self._waiting_since: float | None = None
 
     @property
     def configured(self) -> bool:
         return bool(self._ntfy_topic)
+
+    @property
+    def waiting(self) -> bool:
+        return bool(self._pending)
+
+    def waited_total(self) -> float:
+        """Seconds spent waiting for a decision so far, including right now."""
+        current = time.monotonic() - self._waiting_since if self._waiting_since is not None else 0.0
+        return self._waited_sec + current
 
     async def request(self, description: str) -> ApprovalOutcome:
         """Publish a push notification with Approve/Deny action buttons and
@@ -56,14 +70,33 @@ class ApprovalManager:
 
         request_id = uuid.uuid4().hex
         future: asyncio.Future[ApprovalOutcome] = asyncio.get_running_loop().create_future()
+        if not self._pending:
+            self._waiting_since = time.monotonic()
         self._pending[request_id] = future
         try:
-            await self._publish(request_id, description)
+            try:
+                await self._publish(request_id, description)
+            except Exception:
+                logging.warning("Could not send the approval request", exc_info=True)
+                return ApprovalOutcome(False, "could_not_send")
             return await asyncio.wait_for(future, timeout=self._timeout_sec)
         except TimeoutError:
             return ApprovalOutcome(False, "timeout")
         finally:
             self._pending.pop(request_id, None)
+            if not self._pending and self._waiting_since is not None:
+                self._waited_sec += time.monotonic() - self._waiting_since
+                self._waiting_since = None
+
+    def deny_all(self, reason: str) -> int:
+        """End every pending wait as a denial, e.g. because its command was
+        stopped or has ended. Returns how many were waiting."""
+        denied = 0
+        for future in self._pending.values():
+            if not future.done():
+                future.set_result(ApprovalOutcome(False, reason))
+                denied += 1
+        return denied
 
     def resolve(self, request_id: str, approved: bool) -> bool:
         """Called from the main loop when an approval_decision message

@@ -13,12 +13,15 @@ import websockets
 from .approvals import ApprovalManager
 from .audit import AuditLog
 from .command_recipes import CommandRecipeStore
-from .config import Settings
+from .config import Settings, time_limit_problem
 from .dispatcher import DispatchResult, Dispatcher
 from . import echo_server
 from .gate import _connect_persistent_upstream_client, build_gate
+from .hotkey import StopHotkey
 from .local_voice import EchoVoice, LocalVoice
 from .policy import PolicyEngine
+from .run_control import RunControl
+from .runner import CommandRunner
 from .speaker import MiniSpeaker
 from .triggers import TriggerScheduler, TriggerStore, fire_trigger
 from .wakeword import LocalWakeWordPipeline, resolve_wakeword_model
@@ -53,11 +56,35 @@ class _SuppressCosmeticNotificationWarnings(logging.Filter):
         return not record.getMessage().startswith("Failed to validate notification:")
 
 
-async def _handle_message(
-    raw: str, dispatcher: Dispatcher, approvals: ApprovalManager, speaker, socket,
-    trigger_store: TriggerStore | None = None, trigger_speaker=None, echo_device_name: str | None = None,
-) -> None:
-    """`speaker` is whichever voice owns THIS channel -- for the relay that's
+class OneVoice:
+    """A speaker that finishes one sentence before starting the next. Several
+    commands can now be in flight on one device, and it skips empty answers."""
+
+    def __init__(self, speaker) -> None:
+        self._speaker = speaker
+        self._turn = asyncio.Lock()
+
+    def start(self) -> None:
+        self._speaker.start()
+
+    def stop(self) -> None:
+        self._speaker.stop()
+
+    async def say(self, text: str) -> float:
+        if not text.strip():
+            return 0.0
+        async with self._turn:
+            return await self._speaker.say(text)
+
+
+class RelayMessages:
+    """Handles what arrives over the relay socket.
+
+    accept() never waits. The socket carries phone approvals and Stop as well
+    as commands, so a receive loop that waited for each command to finish
+    could not read the approval that command was waiting for.
+
+    `speaker` is whichever voice owns THIS channel -- for the relay that's
     an EchoVoice, so an Alexa-originated request is answered by the same
     Echo that heard it rather than by a different device in another room.
     Any object with MiniSpeaker's `async say(text) -> float` works here; see
@@ -66,25 +93,65 @@ async def _handle_message(
     `trigger_speaker` is deliberately separate: a webhook trigger arrives on
     this same socket, but nobody spoke to an Echo to cause it -- it came
     from a phone POST -- so its answer belongs on the PC, not read aloud
-    into whatever room the Echo happens to be in. Falls back to `speaker`
-    when not supplied."""
-    try:
-        payload = json.loads(raw)
-        message_type = payload["type"]
-    except (KeyError, ValueError, json.JSONDecodeError):
-        logging.warning("Ignored malformed relay message")
-        return
+    into whatever room the Echo happens to be in."""
 
-    if message_type == "approval_decision":
-        request_id = payload.get("id")
-        approved = payload.get("approved")
-        if not isinstance(request_id, str) or not isinstance(approved, bool):
-            logging.warning("Ignored malformed approval_decision message")
+    def __init__(
+        self, runner: CommandRunner, approvals: ApprovalManager, speaker, *, trigger_speaker,
+        trigger_store: TriggerStore | None = None, echo_device_name: str | None = None,
+    ) -> None:
+        self._runner = runner
+        self._approvals = approvals
+        self._speaker = speaker
+        self._trigger_speaker = trigger_speaker
+        self._trigger_store = trigger_store
+        self._echo_device_name = echo_device_name
+        # Outlives any one connection: a dropped socket must not cancel a
+        # command that is part-way through.
+        self._tasks: set[asyncio.Task] = set()
+
+    def accept(self, raw: str | bytes, socket) -> None:
+        try:
+            payload = json.loads(raw)
+            message_type = payload["type"]
+        except (KeyError, TypeError, ValueError):
+            logging.warning("Ignored malformed relay message")
             return
-        approvals.resolve(request_id, approved)
-        return
 
-    if message_type == "webhook_trigger":
+        if message_type == "approval_decision":
+            request_id = payload.get("id")
+            approved = payload.get("approved")
+            if not isinstance(request_id, str) or not isinstance(approved, bool):
+                logging.warning("Ignored malformed approval_decision message")
+                return
+            self._approvals.resolve(request_id, approved)
+        elif message_type == "webhook_trigger":
+            self._start(self._webhook(payload))
+        elif message_type == "command":
+            self._start(self._command(payload, socket))
+        else:
+            logging.warning("Ignored relay message of unknown type=%r", message_type)
+
+    def _start(self, work) -> None:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logging.error("Handling a relay message failed", exc_info=task.exception())
+
+    async def finish(self) -> None:
+        """Wait for everything accepted so far."""
+        while self._tasks:
+            await asyncio.wait(set(self._tasks))
+
+    async def cancel(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await self.finish()
+
+    async def _webhook(self, payload: dict) -> None:
         # Phase 3 (event triggers): the Worker's /trigger route already
         # checked the SHARED TRIGGER_TOKEN before relaying this at all --
         # it has no way to check anything more specific, since individual
@@ -98,92 +165,82 @@ async def _handle_message(
         if not isinstance(name, str) or not isinstance(token, str):
             logging.warning("Ignored malformed webhook_trigger message")
             return
-        if trigger_store is None:
+        if self._trigger_store is None:
             logging.warning("Received a webhook_trigger but ENABLE_TRIGGERS is not set -- ignoring")
             return
-        trigger = await trigger_store.verify_webhook(name, token)
+        trigger = await self._trigger_store.verify_webhook(name, token)
         if trigger is None:
             logging.warning("Rejected webhook_trigger for %r -- unknown trigger, disabled, or bad token", name)
             return
         logging.info("Webhook trigger %r fired", name)
         await fire_trigger(
-            dispatcher, trigger_speaker if trigger_speaker is not None else speaker, trigger,
-            approvals=approvals, echo_device_name=echo_device_name,
+            self._runner, self._trigger_speaker, trigger,
+            approvals=self._approvals, echo_device_name=self._echo_device_name,
         )
-        return
 
-    if message_type != "command":
-        logging.warning("Ignored relay message of unknown type=%r", message_type)
-        return
-
-    utterance = payload.get("utterance")
-    history = payload.get("history")
-    if not isinstance(utterance, str):
-        logging.warning("Ignored malformed relay command")
-        return
-    command_id = payload.get("id")
-    requested_at = payload.get("requestedAt")
-    received_at = time.perf_counter()
-    relay_ms = None
-    if isinstance(requested_at, str):
+    async def _command(self, payload: dict, socket) -> None:
+        utterance = payload.get("utterance")
+        history = payload.get("history")
+        if not isinstance(utterance, str):
+            logging.warning("Ignored malformed relay command")
+            return
+        command_id = payload.get("id")
+        requested_at = payload.get("requestedAt")
+        received_at = time.perf_counter()
+        relay_ms = None
+        if isinstance(requested_at, str):
+            try:
+                requested_dt = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
+                relay_ms = (datetime.now(timezone.utc) - requested_dt.astimezone(timezone.utc)).total_seconds() * 1000
+            except ValueError:
+                pass
+        logging.info(
+            "Received voice command id=%s relay_ms=%s",
+            command_id or "(unknown)",
+            f"{relay_ms:.1f}" if relay_ms is not None else "unknown",
+        )
+        location = payload.get("location")
+        if not (
+            isinstance(location, dict)
+            and isinstance(location.get("countryCode"), str)
+            and isinstance(location.get("postalCode"), str)
+        ):
+            location = None
         try:
-            requested_dt = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
-            relay_ms = (datetime.now(timezone.utc) - requested_dt.astimezone(timezone.utc)).total_seconds() * 1000
-        except ValueError:
-            pass
-    logging.info(
-        "Received voice command id=%s relay_ms=%s",
-        command_id or "(unknown)",
-        f"{relay_ms:.1f}" if relay_ms is not None else "unknown",
-    )
-    location = payload.get("location")
-    if not isinstance(location, dict):
-        location = None
-    elif not (
-        isinstance(location.get("countryCode"), str)
-        and isinstance(location.get("postalCode"), str)
-    ):
-        location = None
-    try:
-        dispatch_started = time.perf_counter()
-        if location:
-            result = await dispatcher.handle(
+            dispatch_started = time.perf_counter()
+            result = await self._runner.handle(
                 utterance,
                 history=history if isinstance(history, list) else None,
                 location=location,
+                say_now=self._speaker.say,
             )
-        else:
-            # Preserve the pre-location call shape for local callers and
-            # older test doubles that only accept utterance/history.
-            result = await dispatcher.handle(
-                utterance,
-                history=history if isinstance(history, list) else None,
+            # Includes any time spent waiting behind another command.
+            dispatch_ms = (time.perf_counter() - dispatch_started) * 1000
+            speech_started = time.perf_counter()
+            await self._speaker.say(result.spoken)
+            speech_ms = (time.perf_counter() - speech_started) * 1000
+            total_ms = (time.perf_counter() - received_at) * 1000
+            logging.info(
+                "Completed voice action id=%s category=%s dispatch_ms=%.1f speech_ms=%.1f total_ms=%.1f",
+                command_id or "(unknown)", result.category, dispatch_ms, speech_ms, total_ms,
             )
-        dispatch_ms = (time.perf_counter() - dispatch_started) * 1000
-        speech_started = time.perf_counter()
-        await speaker.say(result.spoken)
-        speech_ms = (time.perf_counter() - speech_started) * 1000
-        total_ms = (time.perf_counter() - received_at) * 1000
-        logging.info(
-            "Completed voice action id=%s category=%s dispatch_ms=%.1f speech_ms=%.1f total_ms=%.1f",
-            command_id or "(unknown)", result.category, dispatch_ms, speech_ms, total_ms,
-        )
-    except Exception:
-        logging.exception("Voice command failed")
-        result = DispatchResult("That command could not be completed.", "error")
-        await speaker.say(result.spoken)
+        except Exception:
+            logging.exception("Voice command failed")
+            result = DispatchResult("That command could not be completed.", "error")
+            await self._speaker.say(result.spoken)
 
-    # Task #5: report the result back so the Worker's DO can persist it as
-    # this turn's other half (worker/src/index.ts's `turns` table) -- the
-    # PC agent itself never remembers anything across a restart/reconnect,
-    # the DO does. Best-effort: if the socket is already gone, the next
-    # command's history just has one less turn in it, not a crash.
-    try:
-        await socket.send(json.dumps({
-            "type": "result", "utterance": utterance, "spoken": result.spoken, "category": result.category,
-        }))
-    except Exception:
-        logging.warning("Could not report result back to the relay; history for this turn will be missing")
+        # Task #5: report the result back so the Worker's DO can persist it as
+        # this turn's other half (worker/src/index.ts's `turns` table) -- the
+        # PC agent itself never remembers anything across a restart/reconnect,
+        # the DO does. Best-effort: if the socket is already gone, the next
+        # command's history just has one less turn in it, not a crash.
+        try:
+            await socket.send(json.dumps({
+                "type": "result", "utterance": utterance, "spoken": result.spoken or "Stopped.",
+                "category": result.category,
+            }))
+        except Exception:
+            logging.warning("Could not report result back to the relay; history for this turn will be missing")
 
 
 async def run() -> None:
@@ -198,10 +255,15 @@ async def run() -> None:
         worker_approve_url=settings.worker_approve_url,
         timeout_sec=settings.approval_timeout_sec,
     )
+    enable_gate = settings.enable_gate
+    problem = time_limit_problem(settings.workspace, settings.approval_timeout_sec) if enable_gate else None
+    if problem is not None:
+        logging.error("Not starting the gate, so NOVA can only read files: %s", problem)
+        enable_gate = False
     dispatcher = Dispatcher(
         settings.workspace, settings.enable_pi_agent,
         policy=policy, audit=audit, approvals=approvals,
-        enable_gate=settings.enable_gate, approval_timeout_sec=settings.approval_timeout_sec,
+        enable_gate=enable_gate, dry_run=settings.dry_run,
         pi_provider=settings.pi_provider, pi_model=settings.pi_model,
         enable_local_model=settings.enable_local_model,
         local_model_provider=settings.local_model_provider,
@@ -209,18 +271,22 @@ async def run() -> None:
         enable_codex_echo_tools=settings.enable_codex_echo_tools,
         recipe_store=recipe_store,
     )
+    if settings.dry_run:
+        logging.warning("NOVA_DRY_RUN is on: NOVA will describe actions instead of doing them")
+    control = RunControl()
+    runner = CommandRunner(dispatcher, approvals, control)
     # One answer device per channel. The PC-side channels (wake word,
     # triggers) answer on this machine; the Alexa channel answers on the
     # Echo that heard the request. Previously EVERY channel spoke through
     # the Cast device while other paths independently spoke on the Echo,
     # which is what put the same answer on two devices at once.
     if settings.enable_cast_speaker:
-        local_speaker = MiniSpeaker(settings.google_home_name, settings.lan_ip, settings.media_port)
+        local_speaker = OneVoice(MiniSpeaker(settings.google_home_name, settings.lan_ip, settings.media_port))
         logging.info("ENABLE_CAST_SPEAKER is set; PC-side answers go to the Cast device, not this PC")
     else:
-        local_speaker = LocalVoice()
+        local_speaker = OneVoice(LocalVoice())
     local_speaker.start()
-    echo_speaker = EchoVoice(settings.echo_device_name)
+    echo_speaker = OneVoice(EchoVoice(settings.echo_device_name))
     echo_speaker.start()
     # Pay Echo's ~20s device-cache cold-start cost now, during startup,
     # rather than during the owner's first real conversation -- see
@@ -232,7 +298,7 @@ async def run() -> None:
 
     gate_task: asyncio.Task | None = None
     upstream_client = None
-    if settings.enable_gate:
+    if enable_gate:
         # Real device control (task #11), memory (task #5), and web search
         # (task #6). Connecting once here and holding it open for the gate's
         # whole lifetime is the fix for a real, measured bug: passing a raw
@@ -243,12 +309,15 @@ async def run() -> None:
         # against the real running gate, all ~55s, no warm-up benefit. See
         # gate/server.py's _connect_persistent_upstream_client docstring.
         upstream_client = await _connect_persistent_upstream_client(searxng_url=settings.searxng_url)
-        gate = build_gate(policy=policy, audit=audit, approvals=approvals, upstream_client=upstream_client)
+        gate = build_gate(
+            policy=policy, audit=audit, approvals=approvals, upstream_client=upstream_client,
+            control=control, dry_run=settings.dry_run,
+        )
         gate_task = asyncio.create_task(
             gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)
         )
         logging.info("Gate listening on http://%s:%s/mcp", settings.gate_host, settings.gate_port)
-    else:
+    elif problem is None:
         logging.info("ENABLE_GATE is not set; real device control (task #11) is off, Codex stays read-only")
 
     wakeword_task: asyncio.Task | None = None
@@ -260,7 +329,7 @@ async def run() -> None:
         # that's deliberate, not a shortcut.
         model_path, wakeword_name = resolve_wakeword_model(settings.wakeword_model_path, settings.wakeword_fallback_name)
         pipeline = LocalWakeWordPipeline(
-            dispatcher, local_speaker,
+            runner, local_speaker,
             wakeword_model_path=model_path, wakeword_name=wakeword_name, threshold=settings.wakeword_threshold,
             whisper_model=settings.whisper_model, whisper_device=settings.whisper_device,
             whisper_compute_type=settings.whisper_compute_type,
@@ -277,17 +346,36 @@ async def run() -> None:
         # the exact same Dispatcher.handle() every voice command already
         # goes through. Schedule triggers are polled by TriggerScheduler
         # (this background task); webhook triggers fire from
-        # _handle_message() above, reached via the Worker's own /trigger
+        # RelayMessages above, reached via the Worker's own /trigger
         # route -- see triggers.py's module docstring.
         trigger_store = TriggerStore(settings.triggers_db_path)
         trigger_scheduler_task = asyncio.create_task(
             TriggerScheduler(
-                trigger_store, dispatcher, local_speaker, poll_interval_sec=settings.trigger_poll_interval_sec,
+                trigger_store, runner, local_speaker, poll_interval_sec=settings.trigger_poll_interval_sec,
                 approvals=approvals, echo_device_name=settings.echo_device_name,
             ).run()
         )
     else:
         logging.info("ENABLE_TRIGGERS is not set; scheduled/webhook triggers (Phase 3) are off")
+
+    messages = RelayMessages(
+        runner, approvals, echo_speaker, trigger_speaker=local_speaker,
+        trigger_store=trigger_store, echo_device_name=settings.echo_device_name,
+    )
+
+    async def stop_and_say() -> None:
+        await local_speaker.say(await runner.stop())
+
+    stop_hotkey: StopHotkey | None = None
+    if settings.stop_hotkey:
+        loop = asyncio.get_running_loop()
+        try:
+            stop_hotkey = StopHotkey(
+                settings.stop_hotkey, lambda: asyncio.run_coroutine_threadsafe(stop_and_say(), loop),
+            )
+            stop_hotkey.start()
+        except ValueError as error:
+            logging.error("The stop hotkey is off: %s", error)
 
     try:
         backoff = 1
@@ -308,18 +396,16 @@ async def run() -> None:
                     logging.info("Connected to command relay")
                     backoff = 1
                     async for raw in socket:
-                        # echo_speaker, not local_speaker: this is the Alexa
-                        # channel, so the answer belongs on the Echo that
-                        # heard the request.
-                        await _handle_message(
-                            raw, dispatcher, approvals, echo_speaker, socket, trigger_store,
-                            trigger_speaker=local_speaker, echo_device_name=settings.echo_device_name,
-                        )
+                        messages.accept(raw, socket)
             except Exception:
                 logging.exception("Relay connection failed; retrying in %s seconds", backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
     finally:
+        runner.shut_down()
+        if stop_hotkey is not None:
+            stop_hotkey.stop()
+        await messages.cancel()
         if gate_task is not None:
             gate_task.cancel()
             try:

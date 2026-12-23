@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import json
+import ntpath
+import re
 from dataclasses import dataclass
 from enum import Enum
+from fnmatch import fnmatchcase
+from urllib.parse import unquote
 
 
 class Decision(Enum):
@@ -101,9 +106,8 @@ DESKTOP_COMMANDER_TOOLS: tuple[str, ...] = (
 # Windows-MCP 0.8.5 (verified live via a real stdio fastmcp.Client connection
 # to windows-mcp-venv/Scripts/windows-mcp.exe, 20/20 tools classified). Each
 # tool here is a multi-mode dispatcher (e.g. FileSystem covers read/write/
-# list/delete under one name) and the gate currently gates by tool name
-# only, with no per-argument inspection -- so a tool is classified at its
-# single most dangerous mode, never its average one.
+# list/delete under one name), so its entry in the tier table is its single most
+# dangerous mode and _ARG_RULES below lowers the safer ones.
 WINDOWS_MCP_TOOLS: tuple[str, ...] = (
     "Clipboard", "DisplayInventory", "Notification", "Scrape", "Screenshot",
     "Scroll", "Snapshot", "Wait", "WaitFor",
@@ -217,6 +221,53 @@ ONGOING_ACTION_TOOLS: frozenset[str] = frozenset({
     f"{NOVA_ACTIONS_PREFIX}youtube_play",
 })
 
+
+# Calls that change nothing, so a dry run may really make them. Tier 0 is not
+# the same thing: opening an app or clicking is tier 0 and does change things.
+READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {f"{DESKTOP_COMMANDER_PREFIX}{name}" for name in (
+        "get_config", "get_file_info", "get_more_search_results", "get_recent_tool_calls", "get_usage_stats",
+        "list_directory", "list_processes", "list_searches", "list_sessions", "read_file", "read_multiple_files",
+        "read_process_output", "start_search", "stop_search",
+    )}
+    | {f"{WINDOWS_MCP_PREFIX}{name}" for name in (
+        "DisplayInventory", "Scrape", "Screenshot", "Snapshot", "Wait", "WaitFor",
+    )}
+    | {f"{COGMEM_PREFIX}{name}" for name in ("recall", "read_graph", "stats")}
+    | {f"{SEARXNG_PREFIX}{name}" for name in SEARXNG_TOOLS}
+    | {f"{DUCKDUCKGO_PREFIX}{name}" for name in DUCKDUCKGO_TOOLS}
+    | {f"{ECHO_PREFIX}list_devices", f"{NOVA_TRIGGERS_PREFIX}list_triggers"}
+    | {f"{NOVA_ACTIONS_PREFIX}{name}" for name in ("get_time", "list_folder")}
+)
+_READ_ONLY_MODES: dict[str, frozenset[str]] = {
+    f"{WINDOWS_MCP_PREFIX}Clipboard": frozenset({"get"}),
+    f"{WINDOWS_MCP_PREFIX}FileSystem": frozenset({"read", "list", "search", "info"}),
+    f"{WINDOWS_MCP_PREFIX}Process": frozenset({"list"}),
+    f"{WINDOWS_MCP_PREFIX}Registry": frozenset({"get", "list"}),
+}
+
+
+def is_read_only(action: str, arguments: dict | None) -> bool:
+    if action in _READ_ONLY_MODES:
+        return (arguments or {}).get("mode") in _READ_ONLY_MODES[action]
+    return action in READ_ONLY_TOOLS
+
+
+def started_label(action: str, arguments: dict | None) -> str | None:
+    """What a call may leave running, in words fit to speak, or None. Stop
+    uses this to say what it did not close."""
+    arguments = arguments or {}
+    if action == f"{NOVA_ACTIONS_PREFIX}launch_app" or (
+        action == f"{WINDOWS_MCP_PREFIX}App" and arguments.get("mode", "launch") in {"launch", "launch_executable"}
+    ):
+        return str(arguments.get("name") or "an app I opened")
+    if action == f"{NOVA_ACTIONS_PREFIX}youtube_play":
+        return "YouTube"
+    if action in {f"{DESKTOP_COMMANDER_PREFIX}start_process", f"{DESKTOP_COMMANDER_PREFIX}interact_with_process"}:
+        return "a program I started"
+    return None
+
+
 # --- Argument-aware rules (the "gate the moment of consequence" layer) ---
 #
 # The static table below can only classify a tool at its single most
@@ -288,19 +339,45 @@ _ARG_RULES: dict[str, tuple[str, dict[object, Tier]]] = {
 }
 
 # Shortcut takes one free-form "+"-separated combo (input.py:418) with no
-# mode to key on, so it gets a targeted denylist instead of a rule table.
-# win+r is the real concern: the Run dialog is arbitrary execution by
-# another route, which would otherwise walk straight around start_process
-# and PowerShell both still being gated. Deliberately NOT exhaustive -- see
-# SECURITY.md, this is a speed bump on the obvious path, not a boundary.
-_SHORTCUT_ESCALATIONS: frozenset[str] = frozenset({"win+r", "win+x", "ctrl+shift+enter"})
+# mode to key on, so it gets a targeted list instead of a rule table. A combo
+# asks if it CONTAINS one of these: Windows-MCP types unmodified keys one after
+# another, so "tab+enter" is Tab and then Enter. Deliberately NOT exhaustive --
+# see SECURITY.md, this is a speed bump on the obvious path, not a boundary.
+_SHORTCUT_ESCALATIONS: tuple[frozenset[str], ...] = (
+    frozenset({"enter"}),  # sends, submits, or presses the default button
+    frozenset({"alt", "s"}),  # Outlook's Send
+    frozenset({"shift", "delete"}),  # skips the Recycle Bin
+    frozenset({"alt", "f4"}),  # closes the window, or offers to shut down
+    # The Run dialog is arbitrary execution by another route, which would
+    # otherwise walk straight around start_process and PowerShell.
+    frozenset({"win", "r"}),
+    frozenset({"win", "x"}),
+)
+_KEY_ALIASES = {
+    "return": "enter", "del": "delete", "control": "ctrl", "lcontrol": "ctrl", "rcontrol": "ctrl",
+    "lctrl": "ctrl", "rctrl": "ctrl",
+    "menu": "alt", "lmenu": "alt", "rmenu": "alt", "lalt": "alt", "ralt": "alt", "option": "alt",
+    "lshift": "shift", "rshift": "shift", "windows": "win", "command": "win", "lwin": "win", "rwin": "win",
+}
+
+# Files no tool may open, copy, change or search inside, whatever the tier of
+# the tool: they hold keys or passwords, and anything read ends up in a prompt
+# sent to a model.
+_SECRET_FILE_NAMES: tuple[str, ...] = (
+    "*.env", ".env.*", ".dev.vars*", ".secrets.json", "auth.json", "echo-login-data.json",
+    "*.pem", "*.key", "id_rsa*", "id_ed25519*",
+    # Browser password and cookie stores (Chrome/Edge, then Firefox).
+    "login data*", "cookies", "cookies-journal", "logins.json", "key4.db", "cookies.sqlite*",
+)
+_PATH_ARGUMENTS = frozenset({
+    "path", "paths", "file_path", "source", "destination", "sourcepdfpath", "outputpath",
+})
 
 # Tools whose _TIER_TABLE entry exists only because a name-only table had to
 # pin them at their worst mode. For these, an argument rule is the REAL
 # classification and replaces that placeholder outright (a rule may resolve
 # lower than the static entry). Every other tool takes the stricter of the
-# two, so a rule can only tighten. Shortcut is absent on purpose: its rule
-# only ever escalates, so it must not be able to lower its static entry.
+# two, so a rule can only tighten.
 _ARGUMENT_CLASSIFIED: frozenset[str] = frozenset({
     f"{WINDOWS_MCP_PREFIX}FileSystem",
     f"{WINDOWS_MCP_PREFIX}Process",
@@ -311,16 +388,109 @@ _ARGUMENT_CLASSIFIED: frozenset[str] = frozenset({
 })
 
 
-def _normalized_shortcut(value: object) -> str:
-    return "+".join(part.strip().lower() for part in str(value).split("+"))
+def _shortcut_asks(value: object) -> bool:
+    text = str(value).lower()
+    in_order = [_KEY_ALIASES.get(key.strip(), key.strip()) for key in text.split("+")]
+    if in_order == ["shift", "enter"]:
+        return False  # a new line, not a send. In any other order Enter is pressed on its own.
+    # "enter 2" is SendKeys for pressing Enter twice, so only the first word is the key.
+    names = [(key.split() or [""])[0] for key in text.split("+")]
+    keys = frozenset(_KEY_ALIASES.get(name, name) for name in names)
+    if "" in keys or "{" in text or "}" in text:
+        return True  # not a plain combo; braces could smuggle in a key of their own
+    return any(combo <= keys for combo in _SHORTCUT_ESCALATIONS)
+
+
+def _is_secret_path(text: str) -> bool:
+    if text.lower().startswith("file:"):
+        text = unquote(text[5:])
+    parts = []
+    for part in ntpath.normpath(text.replace("/", "\\")).lower().split("\\"):
+        # Windows ignores trailing dots and spaces, and ".env::$DATA" is .env.
+        drive, rest = ntpath.splitdrive(part)
+        parts.append((rest or drive).split(":")[0].rstrip(" ."))
+    name = parts[-1]
+    if any(part == ".ssh" or part.startswith("ssh~") for part in parts):
+        return True
+    if re.search(r"~\d", name):
+        return True  # a Windows short name such as ENV~1 hides which file it is
+    return name != ".env.example" and any(fnmatchcase(name, pattern) for pattern in _SECRET_FILE_NAMES)
+
+
+def _names_secret_file(arguments: dict) -> bool:
+    for key, value in arguments.items():
+        if str(key).lower() not in _PATH_ARGUMENTS:
+            continue
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            if not isinstance(item, str):
+                continue
+            # A list can also arrive as one JSON string, so check its pieces.
+            if any(_is_secret_path(piece) for piece in [item, *re.split(r"[\[\]\",]", item)] if piece.strip()):
+                return True
+    return False
+
+
+def _search_exclusions() -> str:
+    """ripgrep patterns that leave out hidden files and every secret file.
+    Letters become [xX] because ripgrep matches these case-sensitively."""
+    return "|".join(["!.*"] + [
+        "!" + re.sub("[a-z]", lambda letter: f"[{letter[0]}{letter[0].upper()}]", name)
+        for name in _SECRET_FILE_NAMES
+    ])
+
+
+_SEARCH_EXCLUSIONS = _search_exclusions()
+
+
+def narrowed_arguments(action: str, arguments: dict | None) -> dict | None:
+    """The arguments the gate really passes on. A content search of a folder
+    prints matching lines, so it must leave secret files out. Denying by path
+    can't do that, and a filePattern such as ".env" or "*" makes ripgrep search
+    hidden files even without includeHidden. The last matching pattern wins, so
+    these go last."""
+    if action != f"{DESKTOP_COMMANDER_PREFIX}start_search" or (arguments or {}).get("searchType") != "content":
+        return arguments
+    asked = arguments.get("filePattern")
+    if not asked and str(arguments.get("path", "")).lower().endswith((".docx", ".xlsx", ".xlsm", ".xls")):
+        return arguments  # a single file, which any pattern would filter out
+    patterns = f"{asked}|{_SEARCH_EXCLUSIONS}" if asked else _SEARCH_EXCLUSIONS
+    return {**arguments, "filePattern": patterns}
+
+
+def _presses_enter(text: object) -> bool:
+    return "\n" in str(text) or "\r" in str(text)
+
+
+def _has_line_break(value: object) -> bool:
+    """Whether any text in MultiEdit's fields would press Enter."""
+    if isinstance(value, str) and value:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return True  # unreadable, so assume the worst
+    return any(_presses_enter(part) for field in value or [] for part in (field if isinstance(field, list) else [field]))
+
+
+def _safety_rule(action: str, arguments: dict) -> tuple[Tier, str] | None:
+    """Checks that hold on top of the tier table and can only tighten it."""
+    if _names_secret_file(arguments):
+        return Tier.MANUAL, "that file holds keys or passwords"
+    if action == f"{DESKTOP_COMMANDER_PREFIX}start_search" and (
+        str(arguments.get("includeHidden", False)).lower() not in {"false", "none"}
+    ):
+        return Tier.MANUAL, "hidden files can hold keys or passwords"
+    if action == f"{WINDOWS_MCP_PREFIX}Shortcut" and _shortcut_asks(arguments.get("shortcut", "")):
+        return Tier.ASK, "that key can send, delete, close or run something"
+    if (action == f"{WINDOWS_MCP_PREFIX}Type" and _presses_enter(arguments.get("text", ""))) or (
+        action == f"{WINDOWS_MCP_PREFIX}MultiEdit"
+        and any(_has_line_break(arguments.get(key)) for key in ("locs", "labels"))
+    ):
+        return Tier.ASK, "a line break presses Enter"
+    return None
 
 
 def _argument_tier(action: str, arguments: dict | None) -> Tier | None:
     """The tier an argument rule asks for, or None if no rule applies."""
-    if action == f"{WINDOWS_MCP_PREFIX}Shortcut":
-        combo = _normalized_shortcut((arguments or {}).get("shortcut", ""))
-        return Tier.ASK if combo in _SHORTCUT_ESCALATIONS else None
-
     rule = _ARG_RULES.get(action)
     if rule is None:
         return None
@@ -426,10 +596,8 @@ _TIER_TABLE: dict[str, Tier] = {
     f"{WINDOWS_MCP_PREFIX}FileSystem": Tier.MANUAL,
     f"{WINDOWS_MCP_PREFIX}Process": Tier.MANUAL,
 
-    # Shortcut is NOT argument-classified -- its rule can only escalate, never
-    # lower this entry (it isn't in _ARGUMENT_CLASSIFIED). Tier 0 as the base
-    # because a hotkey is the same risk class as a click; win+r and friends
-    # escalate to tier 1 via _SHORTCUT_ESCALATIONS.
+    # Tier 0 as the base because a hotkey is the same risk class as a click;
+    # Enter, win+r and friends escalate to tier 1 (_safety_rule).
     f"{WINDOWS_MCP_PREFIX}Shortcut": Tier.AUTO,
 
     # Tier 2, unchanged: free-form arbitrary execution with no discriminator
@@ -542,6 +710,10 @@ class PolicyEngine:
                 reason_suffix = f" (by argument, {tier.name}->{resolved.name})"
             tier = resolved
 
+        rule = _safety_rule(action, arguments or {})
+        if rule is not None and rule[0].value > tier.value:
+            tier, reason_suffix = rule[0], f" ({rule[1]})"
+
         if tier is Tier.AUTO:
             return PolicyResult(Decision.ALLOW, tier, "tier 0: reversible, auto-run" + reason_suffix)
 
@@ -550,5 +722,7 @@ class PolicyEngine:
 
         # Tier.MANUAL: no remote approval path exists for voice by design.
         if origin is Origin.VOICE:
-            return PolicyResult(Decision.DENY, tier, "tier 2: no remote approval path exists for this action")
+            return PolicyResult(
+                Decision.DENY, tier, "tier 2: no remote approval path exists for this action" + reason_suffix,
+            )
         return PolicyResult(Decision.ASK, tier, "tier 2: requires in-person confirmation even though triggered locally")

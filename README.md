@@ -194,7 +194,7 @@ cd ..
 
 # Point Pi at the gate
 cd C:\Users\naman\Desktop\alexa-echo-bots
-pi install npm:pi-mcp-extension -l
+pi install npm:pi-mcp-extension@1.5.0 -l
 ```
 
 Windows-MCP requires Python ≥3.14, kept in its own dedicated venv
@@ -273,6 +273,10 @@ launches, and memory decay need approval; and DC's `force_terminate`/`kill_proce
 (`set_config_value` is also hard-denied in code regardless of the tier
 table, since it can rewrite Desktop Commander's own safety lists at
 runtime). See `SECURITY.md` for the complete, per-tool breakdown.
+
+NOVA runs one command at a time. To stop it, press Ctrl+Alt+Backspace
+(`STOP_HOTKEY`) or say "Alexa, ask nova assistant to stop everything". To see
+what it would do without letting it change anything, set `NOVA_DRY_RUN=true`.
 
 Verified live, 2026-08-08: mounting two or more upstream servers in the same
 gate makes FastMCP's proxy prefix every tool name by server

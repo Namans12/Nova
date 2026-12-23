@@ -139,7 +139,9 @@ actually-installed package source, not documentation:
 | `windows-mcp_Registry` | `mode` | `get`, `list` | — | `set`, `delete` |
 | `windows-mcp_App` | `mode` | `launch`, `switch`, `resize` | `launch_executable` | — |
 | `windows-mcp_Type` | `press_enter` | `false` | `true` | — |
-| `windows-mcp_Shortcut` | `shortcut` | everything else | `win+r`, `win+x`, `ctrl+shift+enter` | — |
+| `windows-mcp_Shortcut` | `shortcut` | everything else | anything containing Enter (except `shift+enter`), `alt+s`, `shift+delete`, `alt+f4`, `win+r`, `win+x` | — |
+| `windows-mcp_Type`, `MultiEdit` | the text | one line | contains a line break, which Windows-MCP types as Enter | — |
+| any file tool | the path | — | — | a file that holds keys or passwords (below) |
 | `desktop-commander_write_file` | `mode` | `append` | `rewrite` | — |
 
 This is the implementation catching up to what section 6 of `spec.md`
@@ -164,12 +166,47 @@ tool name still fails closed. All 51 of these cases are asserted in tests.
 
 **What this deliberately costs.** Making `Click` Tier 0 means NOVA can click
 *anything* on screen without asking, including an on-screen "Send" or
-"Delete" button. The `press_enter` rule catches Enter-to-send but **not**
+"Delete" button. The Enter rules catch Enter-to-send but **not**
 click-to-send, so message-sending by voice is now reachable — which is a
 knowing reversal of section 6's original "sending messages/emails" Tier 2
 line, accepted by the owner in exchange for removing the approval flood.
 `Shortcut`'s denylist is a speed bump on the obvious escalation path
 (`win+r` → Run dialog → arbitrary execution), not an exhaustive boundary.
+
+### Files that hold keys or passwords
+
+`.env` files, `auth.json`, private keys, anything in `.ssh` and browser
+password and cookie stores (`_SECRET_FILE_NAMES` in `policy.py`) are denied to
+every file tool, however the path is written, and so is searching hidden
+files. Pi's own `read,grep,find,ls` are no longer offered when the gate is on,
+because they bypassed this and the audit log.
+
+A content search prints matching lines, so the gate adds patterns to it that
+leave out hidden files and every secret file (`narrowed_arguments` in
+`policy.py`).
+
+What this does not catch: a secret kept in a file with an ordinary name, and a
+file opened in an app and read off the screen.
+
+### One command at a time, and Stop
+
+Every channel goes through `runner.py`, which runs one command at a time. The
+gate accepts a tool call only while the command it belongs to is running, so
+an approval tapped after that command ended does nothing. For the same reason
+it refuses calls from anything other than a running NOVA command, such as Pi
+started by hand in this folder.
+
+Stop (`STOP_HOTKEY`, or "stop" / "cancel everything" on any channel) denies
+pending approvals, drops waiting commands and ends the model's processes. If
+those can't be confirmed gone, the gate stays shut until NOVA restarts. Other
+schedules due at the same moment are skipped until their next time. Stop
+does not close apps or programs already started, and one tool call already
+under way may finish.
+
+An approval lasts 120 s and one tool call 120 s. Pi waits 300 s for the gate
+(`requestTimeoutMs` in `.pi/mcp.json`). The gate does not start if these don't
+fit inside each other, because Pi would report a failure while the approved
+action still ran.
 
 ### Safe command recipes
 
@@ -200,9 +237,9 @@ allowed-directories lists at runtime — a real, documented policy-engine
 bypass — so it is hard-denied in `gate/middleware.py` unconditionally, not
 just via its tier-table entry.
 
-**Windows-MCP** (20 tools, each a multi-mode dispatcher gated by tool name
-only — a tool is classified at its single most dangerous mode, not its
-average one):
+**Windows-MCP** (20 tools, each a multi-mode dispatcher). These are the
+starting tiers, set by a tool's most dangerous mode. The argument rules above
+then lower the safer modes and raise the riskier keys and text:
 
 * **Tier 0**: `Clipboard`, `DisplayInventory`, `Notification`, `Scrape`,
   `Screenshot`, `Scroll`, `Snapshot`, `Wait`, `WaitFor`.

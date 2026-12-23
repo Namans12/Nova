@@ -56,8 +56,8 @@ from faster_whisper import WhisperModel
 from openwakeword.model import Model as WakeWordModel
 from pysilero_vad import SileroVoiceActivityDetector
 
-from .dispatcher import Dispatcher
 from .notify import send_away_alert
+from .runner import CommandRunner
 from .speaker import MiniSpeaker
 
 _SAMPLE_RATE = 16000
@@ -100,7 +100,7 @@ _SLOW_DISPATCH_NOTIFY_THRESHOLD_SEC = 15.0
 class LocalWakeWordPipeline:
     def __init__(
         self,
-        dispatcher: Dispatcher,
+        dispatcher: CommandRunner,
         speaker: MiniSpeaker,
         *,
         wakeword_model_path: str,
@@ -304,7 +304,13 @@ class LocalWakeWordPipeline:
 
         logging.info("Local wake-word command: %r", text)
         dispatch_started_at = time.monotonic()
-        result = await self._dispatcher.handle(text, history=list(self._history))
+        result = await self._dispatcher.handle(text, history=list(self._history), say_now=self._speaker.say)
+        if result.category == "stopped":
+            # No follow-up window: after the stop hotkey the PC says "Stopped."
+            # out loud, and the microphone would take that as a new command.
+            if result.spoken:
+                await self._speaker.say(result.spoken)
+            return False
         if time.monotonic() - dispatch_started_at >= _SLOW_DISPATCH_NOTIFY_THRESHOLD_SEC:
             await self._notify_output_ready()
         spoken_seconds = await self._speaker.say(result.spoken)
