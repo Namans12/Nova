@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,18 @@ def time_limit_problem(workspace: Path, approval_sec: float) -> str | None:
     )
 
 
+def screen_check_mode(text: str) -> str:
+    mode = text.strip().lower()
+    if mode in {"", "off", "false", "0", "no"}:
+        return "off"
+    if mode in {"log", "on"}:
+        return mode
+    if mode not in {"true", "1", "yes"}:
+        # A typo in a safety setting should not quietly turn it off.
+        logging.error("SCREEN_CHECK is %r, but only off, log and on are known. Using on.", text)
+    return "on"
+
+
 @dataclass(frozen=True)
 class Settings:
     worker_ws_url: str
@@ -64,6 +77,7 @@ class Settings:
     enable_gate: bool
     stop_hotkey: str
     dry_run: bool
+    screen_check: str
     searxng_url: str
     enable_local_wake_word: bool
     wakeword_model_path: str
@@ -151,6 +165,9 @@ class Settings:
             # Reads really happen; anything that would change something is
             # only described and logged.
             dry_run=os.environ.get("NOVA_DRY_RUN", "false").lower() == "true",
+            # Looks at what is under each click before it happens
+            # (screen_check.py). "log" only records what "on" would ask.
+            screen_check=screen_check_mode(os.environ.get("SCREEN_CHECK", "off")),
             # Ends the current command from any window (runner.py). Blank
             # turns it off.
             stop_hotkey=os.environ.get("STOP_HOTKEY", "ctrl+alt+backspace").strip(),

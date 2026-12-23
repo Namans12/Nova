@@ -164,14 +164,43 @@ back to the stricter outcome — `FileSystem` with no `mode`, an unrecognised
 `mode`, or a non-string `mode` all still resolve to Tier 2/deny. An unknown
 tool name still fails closed. All 51 of these cases are asserted in tests.
 
-**What this deliberately costs.** Making `Click` Tier 0 means NOVA can click
-*anything* on screen without asking, including an on-screen "Send" or
-"Delete" button. The Enter rules catch Enter-to-send but **not**
-click-to-send, so message-sending by voice is now reachable — which is a
-knowing reversal of section 6's original "sending messages/emails" Tier 2
-line, accepted by the owner in exchange for removing the approval flood.
+**What this deliberately costs.** Making `Click` Tier 0 means that, with
+`SCREEN_CHECK=off` (the default), NOVA can click *anything* on screen without
+asking, including an on-screen "Send" or "Delete" button. The Enter rules
+catch Enter-to-send but **not** click-to-send. The owner accepted this in
+exchange for removing the approval flood. `SCREEN_CHECK=on` closes most of it.
 `Shortcut`'s denylist is a speed bump on the obvious escalation path
 (`win+r` → Run dialog → arbitrary execution), not an exhaustive boundary.
+
+### What is under a click (`SCREEN_CHECK`)
+
+Before `Click`, `Type`, `MultiSelect` or `MultiEdit`, the gate asks Windows'
+accessibility service what is at each point (`screen_check.py`,
+`windows_ui.py`). It asks for approval if the click would press a button, link
+or menu item with a risky word (send, delete, pay, allow and similar), press
+OK, Yes or Continue in a window about one of those, or if it can't tell what is
+there within 0.5 s. Text fields, list items, checkboxes and tabs stay free.
+
+- The phone shows the control and window: `Click "Send" in "WhatsApp"?`
+- Just before clicking it moves the pointer there and looks again, because
+  some apps show Delete or Archive only under the pointer. If the control is
+  not the one approved, or a free click would now land on something risky,
+  nothing is clicked.
+- Several clicks in one call are refused unless they only select list items or
+  checkboxes, or only fill in text fields. Any other click can change what the
+  next one lands on.
+- `label` arguments are refused, because the gate can't tell what they point to.
+- `log` looks and records but never asks. `off` doesn't look at all.
+
+What it does not catch: apps that mislabel their buttons, or label them in a
+language other than English; a dialog that asks "Delete this?" in its text but
+not in its title; a button named only with a symbol such as an arrow; pressing
+a focused button with the space bar; filling in several fields at once, if
+typing in one opens something over the next; and something appearing in the instant
+between the last look and the click. An approval covers the button, not what it
+sends: if the window's title doesn't change, NOVA can't tell that the chat or
+the message did. Button and window names are sent through ntfy, like the rest
+of an approval request.
 
 ### Files that hold keys or passwords
 
@@ -241,10 +270,10 @@ just via its tier-table entry.
 starting tiers, set by a tool's most dangerous mode. The argument rules above
 then lower the safer modes and raise the riskier keys and text:
 
-* **Tier 0**: `Clipboard`, `DisplayInventory`, `Notification`, `Scrape`,
-  `Screenshot`, `Scroll`, `Snapshot`, `Wait`, `WaitFor`.
-* **Tier 1**: `App`, `Click`, `Move`, `MultiEdit`, `MultiSelect`, `Shortcut`,
-  `Type`.
+* **Tier 0**: `Click`, `Clipboard`, `DisplayInventory`, `Move`, `MultiEdit`,
+  `MultiSelect`, `Notification`, `Scrape`, `Screenshot`, `Scroll`, `Shortcut`,
+  `Snapshot`, `Wait`, `WaitFor`.
+* **Tier 1**: `App`, `Type`.
 * **Tier 2**: `FileSystem` (bundles `delete(recursive=True)` under the same
   name as read/list), `PowerShell` (arbitrary command execution), `Process`
   (bundles `kill` under the same name as list/info), `Registry` (bundles

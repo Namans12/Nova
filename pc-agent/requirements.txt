@@ -1,4 +1,5 @@
 aioamazondevices>=14.2,<15
+comtypes>=1.4,<2; sys_platform == "win32"
 croniter>=6.2,<7
 duckduckgo-mcp-server>=0.6,<1
 edge-tts>=6.1,<7

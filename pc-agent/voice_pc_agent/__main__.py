@@ -22,9 +22,11 @@ from .local_voice import EchoVoice, LocalVoice
 from .policy import PolicyEngine
 from .run_control import RunControl
 from .runner import CommandRunner
+from .screen_check import ScreenCheck
 from .speaker import MiniSpeaker
 from .triggers import TriggerScheduler, TriggerStore, fire_trigger
 from .wakeword import LocalWakeWordPipeline, resolve_wakeword_model
+from .windows_ui import Lookup
 
 
 class _SuppressCosmeticNotificationWarnings(logging.Filter):
@@ -243,6 +245,15 @@ class RelayMessages:
             logging.warning("Could not report result back to the relay; history for this turn will be missing")
 
 
+def make_screen_check(mode: str) -> ScreenCheck | None:
+    if mode == "off":
+        return None
+    lookup = Lookup()
+    lookup.start()
+    logging.info("Screen check is %s", mode)
+    return ScreenCheck(mode, lookup)
+
+
 async def run() -> None:
     settings = Settings.from_environment()
     policy = PolicyEngine()
@@ -312,6 +323,7 @@ async def run() -> None:
         gate = build_gate(
             policy=policy, audit=audit, approvals=approvals, upstream_client=upstream_client,
             control=control, dry_run=settings.dry_run,
+            screen=make_screen_check(settings.screen_check),
         )
         gate_task = asyncio.create_task(
             gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)

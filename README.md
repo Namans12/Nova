@@ -278,6 +278,12 @@ NOVA runs one command at a time. To stop it, press Ctrl+Alt+Backspace
 (`STOP_HOTKEY`) or say "Alexa, ask nova assistant to stop everything". To see
 what it would do without letting it change anything, set `NOVA_DRY_RUN=true`.
 
+`SCREEN_CHECK` makes NOVA look at what is under each click and ask first if it
+could send, delete, buy or allow something. It is off by default. Start with
+`SCREEN_CHECK=log`, which never asks. After a few days, run
+`.venv\Scripts\python -m voice_pc_agent.screen_check` in `pc-agent` to see how
+often it would have asked, then decide whether to use `on`.
+
 Verified live, 2026-08-08: mounting two or more upstream servers in the same
 gate makes FastMCP's proxy prefix every tool name by server
 (`desktop-commander_write_file`, `windows-mcp_App`) — a single upstream

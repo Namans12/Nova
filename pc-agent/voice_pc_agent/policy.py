@@ -577,9 +577,9 @@ _TIER_TABLE: dict[str, Tier] = {
     # request cost four separate phone approvals (see _ARG_RULES' comment).
     # The moment of consequence is gated instead: Type's press_enter (the
     # send), Shortcut's escalation combos, App's launch_executable -- all via
-    # _ARG_RULES above. Accepted, deliberate cost: NOVA can now click
-    # anything on screen unattended, including an on-screen Send or Delete
-    # button, which press_enter does not catch. See SECURITY.md.
+    # _ARG_RULES above. Accepted, deliberate cost: these rules never see
+    # what is under a click, such as an on-screen Send or Delete button.
+    # screen_check.py does, with SCREEN_CHECK=on. See SECURITY.md.
     f"{WINDOWS_MCP_PREFIX}Click": Tier.AUTO,
     f"{WINDOWS_MCP_PREFIX}Move": Tier.AUTO,
     f"{WINDOWS_MCP_PREFIX}MultiEdit": Tier.AUTO,

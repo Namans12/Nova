@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 
 import mcp.types as mt
@@ -12,8 +13,18 @@ from fastmcp.tools.tool import ToolResult
 from ..approvals import ApprovalManager
 from ..audit import AuditLog
 from ..config import TOOL_CALL_LIMIT_SEC
-from ..policy import Decision, PolicyEngine, is_read_only, narrowed_arguments, started_label
+from ..policy import (
+    WINDOWS_MCP_PREFIX,
+    Decision,
+    PolicyEngine,
+    PolicyResult,
+    Tier,
+    is_read_only,
+    narrowed_arguments,
+    started_label,
+)
 from ..run_control import Run, RunControl
+from ..screen_check import Check, ScreenCheck
 
 # Belt-and-suspenders on top of the policy table (policy.py): set_config_value
 # can rewrite Desktop Commander's OWN blocked-commands/allowed-directories
@@ -50,6 +61,35 @@ class _CommandEnded(Exception):
     """The command a call belonged to ended or was stopped before the call
     could run."""
 
+
+class _ScreenChanged(Exception):
+    """What is under a click is not what was checked or approved."""
+
+
+# Looks again just before a checked click runs; set only when SCREEN_CHECK=on.
+_last_look: ContextVar[Callable[[], Awaitable[bool]] | None] = ContextVar("nova_gate_last_look", default=None)
+
+class _Place:
+    """A call's place in line while the screen is being looked at. Looking
+    takes a moment, and a key press sent just after a click must not overtake
+    it. Held only until the call joins its upstream's own line, or stops to
+    wait for a tap."""
+
+    def __init__(self, line: asyncio.Lock) -> None:
+        self._line = line
+        self._held = False
+
+    async def take(self) -> None:
+        await self._line.acquire()
+        self._held = True
+
+    def give_up(self) -> None:
+        if self._held:
+            self._held = False
+            self._line.release()
+
+
+_place: ContextVar[_Place | None] = ContextVar("nova_gate_place", default=None)
 
 # The command each gate call arrived under, captured before any wait so a late
 # approval can never be credited to whatever command is running by then.
@@ -108,10 +148,20 @@ class UpstreamSessionSerializer(Middleware):
         try:
             # Covers waiting for the lock too, so the total stays bounded.
             async with asyncio.timeout(TOOL_CALL_LIMIT_SEC):
+                place = _place.get()
+                if place is not None:
+                    # The next call wakes only after this one is waiting for `lock`.
+                    place.give_up()
                 async with lock:
                     run = _calling_run.get()
                     if not self._control.allows(run):
                         raise _CommandEnded
+                    last_look = _last_look.get()
+                    if last_look is not None:
+                        if not await last_look():
+                            raise _ScreenChanged
+                        if not self._control.allows(run):  # looking took a moment
+                            raise _CommandEnded
                     run.note_started(started_label(context.message.name, context.message.arguments))
                     return await call_next(context)
         except TimeoutError:
@@ -132,24 +182,56 @@ class PolicyGateMiddleware(Middleware):
 
     def __init__(
         self, policy: PolicyEngine, audit: AuditLog, approvals: ApprovalManager, control: RunControl,
-        *, dry_run: bool = False,
+        *, dry_run: bool = False, screen: ScreenCheck | None = None,
     ) -> None:
         self._policy = policy
         self._audit = audit
         self._approvals = approvals
         self._control = control
         self._dry_run = dry_run
+        self._screen = screen
+        self._clicks_line = asyncio.Lock()
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
+        run = self._control.current
+        _calling_run.set(run)
+        _last_look.set(None)
+        _place.set(None)
+        looks = self._screen is not None and self._screen.mode != "off"
+        if not looks or not context.message.name.startswith(WINDOWS_MCP_PREFIX):
+            return await self._handle(context, call_next, run)
+        place = _Place(self._clicks_line)
+        await place.take()
+        _place.set(place)
+        try:
+            return await self._handle(context, call_next, run)
+        finally:
+            place.give_up()
+
+    async def _look(self, tool_name: str, arguments: dict | None) -> Check | None:
+        if self._screen is None:
+            return None
+        try:
+            return await self._screen.check(tool_name, arguments)
+        except Exception:
+            if self._screen.mode != "log":
+                raise  # no check, no click
+            logging.exception("The screen check failed; carrying on because it is only logging")
+            return None
+
+    async def _handle(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+        run: Run | None,
+    ) -> ToolResult:
         tool_name = context.message.name
         arguments = context.message.arguments
         detail = f"{tool_name}({_summarize_arguments(arguments)})"
-        run = self._control.current
-        _calling_run.set(run)
         command_id = run.id if run is not None else None
 
         if not self._control.allows(run):
@@ -175,20 +257,40 @@ class PolicyGateMiddleware(Middleware):
         # without press_enter). See policy.py's _ARG_RULES for why, and for
         # the fail-closed guarantee when arguments are missing or malformed.
         result = self._policy.evaluate(tool_name, arguments=arguments)
+        check = await self._look(tool_name, arguments) if result.decision is not Decision.DENY else None
+        if check is not None and self._screen.mode == "log":
+            note = check.note(already_asks=result.decision is Decision.ASK)
+            result = PolicyResult(result.decision, result.tier, f"{result.reason}; {note}")
+            check = None  # recorded, and otherwise as if it had not looked
+        elif check is not None:
+            if check.refusal:
+                result = PolicyResult(Decision.DENY, result.tier, f"screen check: {check.refusal}")
+            else:
+                detail = check.question
+                if check.risk and result.decision is Decision.ALLOW:
+                    result = PolicyResult(Decision.ASK, Tier.ASK, f"screen check: {check.risk}")
         row_id = await self._audit.record(
             utterance=detail, action=tool_name, tier=result.tier.value,
             decision=result.decision.value, reason=result.reason, command_id=command_id,
         )
 
+        if check is not None and check.refusal:
+            await self._audit.resolve(row_id, "denied")
+            return _deny_result(check.refusal)
+
         if self._dry_run and result.decision is not Decision.DENY and not is_read_only(tool_name, arguments):
             await self._audit.resolve(row_id, "dry_run")
-            asked = "asked for approval to run" if result.decision is Decision.ASK else "run"
+            asked = "asked for approval:" if result.decision is Decision.ASK else "run"
             # Marked as an error only because tools with an output schema may
             # not succeed without matching data, and there is none to give.
             return _deny_result(
-                f"Dry run: would have {asked} {detail}. Nothing was changed. This is expected: "
+                f"Dry run: would have {asked} {detail.rstrip('?')}. Nothing was changed. This is expected: "
                 "say what you would have done, and carry on."
             )
+
+        if check is not None:
+            approved = result.decision is Decision.ASK
+            _last_look.set(lambda: self._screen.still_ok(check, tool_name, arguments, approved=approved))
 
         context = context.copy(message=context.message.model_copy(
             update={"arguments": narrowed_arguments(tool_name, arguments)},
@@ -200,6 +302,8 @@ class PolicyGateMiddleware(Middleware):
             except _CommandEnded:
                 await self._audit.resolve(row_id, "not_run")
                 return _deny_result("The command this belongs to has ended. Stop here.")
+            except _ScreenChanged:
+                return await self._screen_changed(row_id)
             except Exception:
                 await self._audit.resolve(row_id, "failed")
                 raise
@@ -220,6 +324,9 @@ class PolicyGateMiddleware(Middleware):
         if not self._control.allows(run):
             await self._audit.resolve(row_id, "not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")
+        place = _place.get()
+        if place is not None:
+            place.give_up()  # nothing else should wait for a tap on the phone
         outcome = await self._approvals.request(detail)
         await self._audit.resolve(row_id, "approved" if outcome.approved else f"not_approved:{outcome.reason}")
         if not outcome.approved:
@@ -229,3 +336,9 @@ class PolicyGateMiddleware(Middleware):
         except _CommandEnded:
             await self._audit.resolve(row_id, "approved_but_not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")
+        except _ScreenChanged:
+            return await self._screen_changed(row_id)
+
+    async def _screen_changed(self, row_id: int) -> ToolResult:
+        await self._audit.resolve(row_id, "screen_changed")
+        return _deny_result("Not done: the screen changed in the meantime. Look at the screen again, then decide.")

@@ -5,7 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -27,7 +27,8 @@ except Exception:
     sys.modules["voice_pc_agent.echo_server"] = MagicMock()
 
 from tests.test_approvals import make_manager  # noqa: E402
-from voice_pc_agent.__main__ import OneVoice, RelayMessages  # noqa: E402
+from voice_pc_agent.__main__ import OneVoice, RelayMessages, make_screen_check  # noqa: E402
+from voice_pc_agent.config import Settings  # noqa: E402
 from voice_pc_agent.dispatcher import DispatchResult  # noqa: E402
 from voice_pc_agent.run_control import RunControl  # noqa: E402
 from voice_pc_agent.runner import CommandRunner  # noqa: E402
@@ -116,6 +117,20 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             self.messages.accept(raw, self.socket)
         await self.messages.finish()
         self.assertEqual(self.speaker.said, [])
+
+
+class ScreenCheckSettingTests(unittest.TestCase):
+    def test_the_setting_reaches_the_check(self) -> None:
+        environment = {
+            "WORKER_WS_URL": "wss://example.invalid/ws", "PC_TOKEN": "x" * 24, "VOICE_WORKSPACE": str(ROOT),
+        }
+        for value, mode in ((None, None), ("off", None), ("log", "log"), ("on", "on")):
+            extra = {} if value is None else {"SCREEN_CHECK": value}
+            with patch.dict("os.environ", {**environment, **extra}, clear=True), \
+                    patch("voice_pc_agent.config.load_dotenv"), patch("voice_pc_agent.__main__.Lookup") as lookup:
+                screen = make_screen_check(Settings.from_environment().screen_check)
+            self.assertEqual(screen.mode if screen else None, mode)
+            self.assertEqual(lookup.return_value.start.called, mode is not None)
 
 
 if __name__ == "__main__":

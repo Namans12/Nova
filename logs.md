@@ -864,3 +864,15 @@ An independent review then found ten defects, all fixed with a test each. The ma
 - **Nothing here has run on Windows.** The hotkey, ending the `pi.CMD` tree and the installed extension version are on `docs/windows-checklist-part-1.md`.
 - The gate now refuses calls when no NOVA command is running, so Pi started by hand in this folder can no longer use the gate's tools.
 - Next: the click check (1.3), then memory (Part 2).
+
+---
+
+## 2026-12-23 — Click check: ask before a click that sends, deletes, buys or allows
+**Author:** Claude
+**Task:** `docs/superpowers/specs/2026-12-23-safety-and-memory-design.md`, section 1.3
+**Changed:** New `screen_check.py` (rules, questions, report) and `windows_ui.py` (UI Automation lookup on its own thread). `gate/middleware.py` checks before deciding and again just before the call. `config.py` and `.env.example`: `SCREEN_CHECK`, default `off`. New dependency, Windows only: `comtypes`.
+**Why:** Clicks run without asking, which includes on-screen Send and Delete buttons. Asking for every click is what flooded the owner's phone before, so this asks only at the risky ones.
+**Verified:** Unit tests on macOS with stand-in controls, including through the gate's real middleware. The control-type numbers were compared with Windows-MCP's own table. An independent review found 14 defects, fixed with tests: icon-only buttons counted as named, an approval for "OK" in one dialog covered another, controls that appear only under the pointer were missed, and `log` could reorder parallel calls. Its recheck found that Ctrl+click still presses buttons, so several clicks in one call could still chain; fixed too.
+**Open issues / follow-ups:**
+- **The lookup has never run on Windows.** `docs/windows-checklist-click-check.md` covers it.
+- Whether `on` asks too often is unknown until `log` has run for a few days, Chrome especially.
