@@ -261,7 +261,7 @@ ENABLE_GATE=true
 With `ENABLE_GATE=true`, `python -m voice_pc_agent` starts the gate
 automatically alongside the relay loop, and the Codex fallback's `--tools`
 allowlist widens to include every gate tool (still never Pi's own raw
-`bash`/`write`/`edit` — see `dispatcher.py`'s `_ask_pi()` for exactly which
+`bash`/`write`/`edit` — see `dispatcher.py`'s `_ask_model()` for exactly which
 flags this changes). Every tool across all eight upstreams is pre-classified
 into tiers in `policy.py` — reads, screenshots, clipboard, notifications,
 memory searches, web searches, Echo speech, locking/launching an app by
@@ -323,6 +323,36 @@ each request, and keeps a short note of what NOVA did for 90 days. Notes that
 match a request are sent to whichever model answers it, including Codex. First
 run `.venv\Scripts\python -m voice_pc_agent.memory_check` in `pc-agent`, which
 measures `MEMORY_MIN_SIMILARITY` for your PC.
+
+### Which model uses the screen
+
+`NAVIGATION_MODEL` in `.env` picks the model that reads the screen, clicks and
+types. None of them needs an API key.
+
+| Value | Uses the screen | Files and other bigger jobs |
+|---|---|---|
+| `codex` (default) | Codex, with your ChatGPT plan | Codex |
+| `claude` | Claude, with your Claude plan | Claude |
+| `ollama` | your local model | Codex |
+
+With `ENABLE_LOCAL_MODEL=true`, ordinary questions still go to the local model,
+and clear screen requests ("click ...", "scroll down") to the model above. If a
+request like "turn on word wrap" stays with the local model, name one:
+"Ask Codex to ..." and "ask Claude to ..." choose for one request. Through
+Alexa: "ask nova assistant to ask Claude to ...".
+
+All of them reach the PC only through the gate, so approvals, Stop, the click
+check, dry run and your notes work the same.
+
+* **Claude:** install Claude Code, run `claude` once and sign in with your plan.
+  NOVA starts that program and never sees your login. Requests count towards
+  your plan's limits.
+* **Ollama:** set `LOCAL_MODEL`, then run
+  `.venv\Scripts\python -m voice_pc_agent.local_model_check` in `pc-agent`. It
+  tries the model on a pretend screen and says whether it's good enough. The
+  model must support tools. It also needs at least 16,384 tokens of context,
+  and Ollama gives it only 4,096 on graphics cards under 24 GB unless you set
+  `OLLAMA_CONTEXT_LENGTH`.
 
 **Persistent memory (task #5)** also has a second half beyond cogmem: the
 Cloudflare Worker's Durable Object SQLite storage (provisioned since the
@@ -459,8 +489,8 @@ an API key and usage billing) or a separately configured search provider.
   timestamp, certificate, and skill ID itself before relaying to the PC.
 * The PC authenticates its WebSocket with a different bearer token.
 * No raw shell command is accepted from speech.
-* All Codex requests are restricted to a configured workspace and read-only
-  Pi tools. Logs contain command categories, not tokens.
+* Codex and Claude get no tools of their own when the gate is on. With the gate
+  off, Codex can only read files in the workspace and Claude can only talk. Logs contain command categories, not tokens.
 * Never commit `.env`, `auth.json`, or worker secrets.
 
 See [SECURITY.md](SECURITY.md) before expanding the allowlist.

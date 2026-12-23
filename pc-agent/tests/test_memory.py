@@ -98,7 +98,7 @@ class MemoryCase(unittest.IsolatedAsyncioTestCase):
                     self.model_got.append(await client.call_tool(tool, arguments, raise_on_error=False))
             return "ANSWER FROM A WEB PAGE"
 
-        self.dispatcher._ask_pi = ask_pi
+        self.dispatcher._ask_model = ask_pi
 
     async def say(self, text: str, **kwargs) -> str:
         return (await self.runner.handle(text, **kwargs)).spoken
@@ -233,24 +233,31 @@ class OwnerOnlyTests(MemoryCase):
 
     async def test_the_model_is_not_offered_them(self) -> None:
         self.set_up()
-        del self.dispatcher._ask_pi
+        del self.dispatcher._ask_model
         started: list[tuple] = []
+        read: list[str] = []
 
-        async def no_process(*args, **kwargs):
+        class Process:
+            pid, returncode = 500, 0
+
+            async def communicate(self, data: bytes) -> tuple[bytes, bytes]:
+                read.append(data.decode())
+                return b"ok", b""
+
+        async def spawn(*args, **kwargs):
             started.append(args)
-            raise asyncio.CancelledError
+            return Process()
 
         with patch("voice_pc_agent.dispatcher.shutil.which", return_value="pi"), \
-                patch("voice_pc_agent.dispatcher.asyncio.create_subprocess_exec", no_process):
+                patch("voice_pc_agent.dispatcher.asyncio.create_subprocess_exec", spawn):
             for local in (False, True):
-                with self.assertRaises(asyncio.CancelledError):
-                    await self.dispatcher._ask_pi("hi", local_mode=local, background="\n\nNOTES")
-        for args in started:
+                await self.dispatcher._ask_model("hi", local_mode=local, background="\n\nNOTES")
+        self.assertEqual(len(started), 2)
+        for args, prompt in zip(started, read):
             tools = args[args.index("--tools") + 1].split(",")
             self.assertIn("mcp_nova_gate_cogmem_recall", tools)
             for name in ("remember", "forget", "consolidate", "save_steps", "find_notes", "set_project"):
                 self.assertNotIn(f"mcp_nova_gate_cogmem_{name}", tools)
-            prompt = args[-1]
             self.assertLess(prompt.index("Request: hi"), prompt.index("NOTES"))  # notes come after the request
 
 
@@ -414,7 +421,7 @@ class SavedStepTests(MemoryCase):
         async def broken(*args, **kwargs):
             raise RuntimeError("no")
 
-        self.dispatcher._ask_pi = broken
+        self.dispatcher._ask_model = broken
         try:
             await self.say("book a table")
         except RuntimeError:

@@ -127,7 +127,7 @@ class FakePi:
         self.returncode = returncode
         self.ended.set()
 
-    async def communicate(self) -> tuple[bytes, bytes]:
+    async def communicate(self, data: bytes | None = None) -> tuple[bytes, bytes]:
         await self.ended.wait()
         return b"done", b""
 
@@ -179,19 +179,19 @@ class PiRunTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         loop.call_later(0.6, self.approvals.deny_all, "test")
         loop.call_later(0.7, self.pi.finish, 0)
-        self.assertEqual(await dispatcher._ask_pi("hello"), "done")
+        self.assertEqual(await dispatcher._ask_model("hello"), "done")
         self.assertEqual(self.kills, [])
         await waiting
 
     async def test_run_limit_still_applies(self) -> None:
         dispatcher = self.make(limit=0.1)
-        self.assertEqual(await dispatcher._ask_pi("hello"), "Codex did not finish in time.")
+        self.assertEqual(await dispatcher._ask_model("hello"), "Codex did not finish in time.")
         self.assertEqual(self.kills, [500])
         self.assertFalse(dispatcher.process_stuck)
 
     async def test_cancelling_a_run_ends_its_process(self) -> None:
         dispatcher = self.make(limit=30)
-        run = asyncio.create_task(dispatcher._ask_pi("hello"))
+        run = asyncio.create_task(dispatcher._ask_model("hello"))
         await asyncio.sleep(0.02)
         run.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -201,7 +201,7 @@ class PiRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelling_during_launch_ends_its_process(self) -> None:
         dispatcher = self.make(limit=30)
         self.launch_delay = 0.05
-        run = asyncio.create_task(dispatcher._ask_pi("hello"))
+        run = asyncio.create_task(dispatcher._ask_model("hello"))
         await asyncio.sleep(0.01)
         run.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -211,13 +211,13 @@ class PiRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_kill_that_cannot_be_confirmed_is_reported(self) -> None:
         dispatcher = self.make(limit=0.1, kill_works=False)
         async with asyncio.timeout(3):
-            await dispatcher._ask_pi("hello")
+            await dispatcher._ask_model("hello")
         self.assertTrue(dispatcher.process_stuck)
 
     async def test_stop_while_the_process_is_ending_still_reports_failure(self) -> None:
         dispatcher = self.make(limit=0.05, kill_works=False)
         self.kill_delay = 0.2
-        run = asyncio.create_task(dispatcher._ask_pi("hello"))
+        run = asyncio.create_task(dispatcher._ask_model("hello"))
         async with asyncio.timeout(3):
             while not self.kills:
                 await asyncio.sleep(0.01)
@@ -229,7 +229,7 @@ class PiRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_pi_builtin_file_tools_are_not_offered(self) -> None:
         dispatcher = self.make(limit=10)
         self.pi.finish(0)
-        await dispatcher._ask_pi("hello")
+        await dispatcher._ask_model("hello")
         arguments = self.commands[0]
         offered = arguments[arguments.index("--tools") + 1].split(",")
         self.assertTrue(all(name.startswith("mcp_nova_gate_") for name in offered), offered[:4])

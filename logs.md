@@ -896,3 +896,22 @@ An independent review then found ten defects, all fixed with a test each. The ma
 - The password check goes by patterns. It refuses some harmless notes ("my pin code is 110001") and can miss a password that isn't called one.
 - Forgotten notes are hidden, not erased.
 - `consolidate` is still not used.
+
+---
+
+## 2026-12-23 — Navigation: Claude and the local model can use the screen too
+**Author:** Claude
+**Task:** the owner asked for Ollama and Claude as well as Codex, without API keys; plan in `docs/superpowers/plans/2026-12-23-navigation-models.md`
+**Changed:**
+- New `models.py`: how Pi and Claude are started, and what to say when Claude fails. `dispatcher.py`: `_ask_pi` is now `_ask_model`; `NAVIGATION_MODEL` and "ask Claude to ..." pick the model; requests about the screen no longer go to a local model that can't use it.
+- The request now goes to Pi on standard input, not on the command line, which passes through `cmd.exe` on Windows.
+- `NAVIGATION_MODEL=ollama` gives the local model seven screen tools. New `local_model_check.py` tries a model on a pretend screen first.
+- `gate/middleware.py`: results over 45,000 characters are cut for Claude, with a note. Claude Code would otherwise replace them with a file it can't open.
+- `.env.example`: `NAVIGATION_MODEL` (default `codex`) and `CLAUDE_MODEL`.
+
+**Why:** Only Codex could click and type. Claude runs as the unmodified `claude -p` with the owner's login, because Anthropic doesn't allow a plan login inside other programs such as Pi.
+**Verified:** Unit tests on macOS. The real Claude Code 2.1.346 on the owner's plan, behind the real gate with a pretend screen: a task of several steps, a 75-second approval, and Stop. The real Pi 1.11 with extension 1.5.0 and a scripted model. An independent review found seven defects, and its recheck six smaller ones; all fixed with tests, but that last round has not been reviewed again. The worst: Claude Code opens `@file` in a prompt by itself, so a web page mentioning `@.env` could have got it past the gate.
+**Open issues / follow-ups:**
+- **Nothing here has run on Windows or with a real Ollama model.** `docs/windows-checklist-navigation.md` covers both.
+- Ollama gives models 4,096 tokens on graphics cards under 24 GB, and NOVA's rules and tools fill most of that. `OLLAMA_CONTEXT_LENGTH=16384` is needed.
+- Antigravity isn't connected.

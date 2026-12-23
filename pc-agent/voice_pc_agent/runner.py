@@ -133,7 +133,7 @@ class CommandRunner:
         self._control.close("stopping")
         self._approvals.deny_all("stopped")
         # Ending the model's processes is part of the command's own clean-up
-        # (Dispatcher._ask_pi), so waiting for the task waits for that too.
+        # (Dispatcher._ask_model), so waiting for the task waits for that too.
         task.cancel()
         await asyncio.wait({task}, timeout=_STOP_LIMIT_SEC)
         if not task.done() or self._dispatcher.process_stuck:

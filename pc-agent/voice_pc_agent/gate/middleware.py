@@ -65,6 +65,54 @@ def _note_step(run: Run, tool: str, arguments: dict | None, controls: tuple[Find
         run.steps.append(step)
 
 
+def _cut(value, left: list[int]):
+    """`value` with what goes over `left[0]` characters left out."""
+    if isinstance(value, str):
+        kept = value[:max(left[0], 0)]
+        left[0] -= len(value)
+        return kept
+    if isinstance(value, list):
+        return [_cut(item, left) for item in value if left[0] > 0]
+    if isinstance(value, dict):
+        # A small one has fixed fields, which the tool's schema may require.
+        kept = {}
+        for key, item in value.items():
+            if left[0] > 0 or len(value) <= 50:
+                left[0] -= len(key) + 4
+                kept[key] = _cut(item, left)
+        return kept
+    left[0] -= 6  # a number, true, false or null, with its comma
+    return value
+
+
+def _shorten(result: ToolResult, limit: int | None) -> ToolResult:
+    """Cut a result its model couldn't read at all if it were longer. The model
+    counts it as JSON, where quotes and line breaks take two characters."""
+    def size(*forms) -> int:
+        return max(len(json.dumps(form, ensure_ascii=False, default=str)) for form in forms)
+
+    texts = [part.text for part in result.content if isinstance(part, mt.TextContent)]
+    whole, structured = size(texts, result.structured_content), result.structured_content
+    if limit is None or whole <= limit:
+        return result
+    kept, budget = texts, limit
+    for _ in range(8):  # escapes aren't spread evenly, so one try may not be enough
+        kept, structured = _cut(texts, [budget]), _cut(result.structured_content, [budget])
+        now = size(kept, structured)
+        if now <= limit:
+            break
+        budget = int(budget * limit / now * 0.95)
+    note = (
+        "[NOVA left out the rest, because this is too long. What you are looking for may be there: scroll, close other "
+        "windows or ask for a smaller part.]"
+    )
+    others = [part for part in result.content if not isinstance(part, mt.TextContent)]
+    content = [*(mt.TextContent(type="text", text=text) for text in [*kept, note]), *others]
+    if isinstance(structured, dict) and isinstance(structured.get("result"), str):
+        structured["result"] += f"\n{note}"
+    return ToolResult(content=content, structured_content=structured, meta=result.meta, is_error=result.is_error)
+
+
 class _CommandEnded(Exception):
     """The command a call belonged to ended or was stopped before the call
     could run."""
@@ -327,7 +375,7 @@ class PolicyGateMiddleware(Middleware):
                 raise
             await self._audit.resolve(row_id, "failed" if getattr(tool_result, "is_error", False) else "completed")
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return tool_result
+            return _shorten(tool_result, run.result_limit)
 
         if result.decision is Decision.DENY:
             await self._audit.resolve(row_id, "denied")
@@ -353,7 +401,7 @@ class PolicyGateMiddleware(Middleware):
         try:
             tool_result = await call_next(context)
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return tool_result
+            return _shorten(tool_result, run.result_limit)
         except _CommandEnded:
             await self._audit.resolve(row_id, "approved_but_not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")

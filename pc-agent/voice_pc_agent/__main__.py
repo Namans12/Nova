@@ -60,6 +60,20 @@ class _SuppressCosmeticNotificationWarnings(logging.Filter):
         return not record.getMessage().startswith("Failed to validate notification:")
 
 
+def make_dispatcher(settings: Settings, **parts) -> Dispatcher:
+    return Dispatcher(
+        settings.workspace, settings.enable_pi_agent, dry_run=settings.dry_run,
+        pi_provider=settings.pi_provider, pi_model=settings.pi_model,
+        enable_local_model=settings.enable_local_model,
+        local_model_provider=settings.local_model_provider,
+        local_model=settings.local_model,
+        navigation_model=settings.navigation_model, claude_model=settings.claude_model,
+        gate_url=f"http://{settings.gate_host}:{settings.gate_port}/mcp",
+        enable_codex_echo_tools=settings.enable_codex_echo_tools,
+        **parts,
+    )
+
+
 class OneVoice:
     """A speaker that finishes one sentence before starting the next. Several
     commands can now be in flight on one device, and it skips empty answers."""
@@ -279,16 +293,8 @@ async def run() -> None:
     if problem is not None:
         logging.error("Not starting the gate, so NOVA can only read files: %s", problem)
         enable_gate = False
-    dispatcher = Dispatcher(
-        settings.workspace, settings.enable_pi_agent,
-        policy=policy, audit=audit, approvals=approvals,
-        enable_gate=enable_gate, dry_run=settings.dry_run,
-        pi_provider=settings.pi_provider, pi_model=settings.pi_model,
-        enable_local_model=settings.enable_local_model,
-        local_model_provider=settings.local_model_provider,
-        local_model=settings.local_model,
-        enable_codex_echo_tools=settings.enable_codex_echo_tools,
-        recipe_store=recipe_store,
+    dispatcher = make_dispatcher(
+        settings, policy=policy, audit=audit, approvals=approvals, enable_gate=enable_gate, recipe_store=recipe_store,
     )
     if settings.dry_run:
         logging.warning("NOVA_DRY_RUN is on: NOVA will describe actions instead of doing them")

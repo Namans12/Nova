@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 import tempfile
@@ -9,6 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastmcp import Client, FastMCP
+from fastmcp.tools import ToolResult
+from mcp.types import TextContent
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -16,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from tests.test_approvals import make_manager  # noqa: E402
 from voice_pc_agent.audit import AuditLog  # noqa: E402
-from voice_pc_agent.gate.middleware import PolicyGateMiddleware, UpstreamSessionSerializer  # noqa: E402
+from voice_pc_agent.gate.middleware import PolicyGateMiddleware, UpstreamSessionSerializer, _shorten  # noqa: E402
 from voice_pc_agent.policy import PolicyEngine  # noqa: E402
 from voice_pc_agent.run_control import RunControl  # noqa: E402
 
@@ -37,6 +40,10 @@ class GateHarness:
             await asyncio.sleep(self.delay)
             self.ran.append("get_time")
             return "noon"
+
+        @self.server.tool(name="windows-mcp_Snapshot")
+        async def snapshot() -> str:
+            return "x" * 900 + "END"
 
         @self.server.tool(name="desktop-commander_start_process")
         async def start_process(command: str) -> str:
@@ -68,6 +75,36 @@ class GateControlTests(unittest.IsolatedAsyncioTestCase):
         self._directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._directory.cleanup)
         self.gate = GateHarness(self._directory.name)
+
+    async def test_a_result_too_long_for_the_model_is_cut_and_says_so(self) -> None:
+        run = self.gate.control.begin()
+        self.assertTrue((await self.gate.call("windows-mcp_Snapshot")).data.endswith("END"))
+        run.result_limit = 950
+        self.assertTrue((await self.gate.call("windows-mcp_Snapshot")).data.endswith("END"))
+        run.result_limit = 500
+        result = await self.gate.call("windows-mcp_Snapshot")
+        for text in (result.data, "".join(part.text for part in result.content)):
+            self.assertGreater(text.count("x"), 400)
+            self.assertNotIn("END", text)
+            self.assertIn("NOVA left out the rest", text)
+
+    def test_cut_results_fit_however_they_are_counted(self) -> None:
+        def text(value) -> ToolResult:
+            return ToolResult(content=[TextContent(type="text", text=value)], structured_content={"result": value})
+        for name, result in (
+            ("quotes", text('{"a": "b\\\\"}\n' * 9000)), ("plain", text("x" * 90000)),
+            ("half", text("x" * 45000 + '"' * 45000)),
+            ("map", ToolResult(structured_content={f"key {i}": i for i in range(9000)})),
+            ("rows", ToolResult(structured_content={"count": 9000, "rows": [{"id": i, "ok": True} for i in range(9000)], "last": "z"})),
+        ):
+            with self.subTest(name):
+                cut = _shorten(result, 45_000)
+                sizes = [len(json.dumps(form, ensure_ascii=False)) for form in ([part.text for part in cut.content], cut.structured_content)]
+                self.assertLess(max(sizes), 46_000)
+                self.assertGreater(max(sizes), 30_000)
+                self.assertIn("NOVA left out the rest", cut.content[-1].text)
+                if name == "rows":
+                    self.assertEqual(set(cut.structured_content), {"count", "rows", "last"})  # its schema may need them
 
     async def test_call_during_a_command_runs(self) -> None:
         self.gate.control.begin()

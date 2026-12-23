@@ -71,7 +71,7 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
         async def no_model(*args, **kwargs) -> str:
             raise AssertionError("a dry run of a saved recipe must not fall through to the model")
 
-        dispatcher._ask_pi = no_model  # type: ignore[method-assign]
+        dispatcher._ask_model = no_model  # type: ignore[method-assign]
         with patch("voice_pc_agent.dispatcher.launch_app") as launch:
             opened = await dispatcher.handle("open Chrome")
             replayed = await dispatcher.handle("launch my browser")

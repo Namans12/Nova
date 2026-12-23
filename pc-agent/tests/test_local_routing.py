@@ -64,7 +64,7 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
         async def reachable() -> bool:
             return True
 
-        dispatcher._ask_pi = fake_ask  # type: ignore[method-assign]
+        dispatcher._ask_model = fake_ask  # type: ignore[method-assign]
         dispatcher._local_model_reachable = reachable  # type: ignore[method-assign]
         result = await dispatcher.handle("what's the weather")
 
@@ -92,7 +92,7 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
         async def should_not_call_pi(*args, **kwargs) -> str:
             raise AssertionError("a bounded YouTube request must not start Pi")
 
-        dispatcher._ask_pi = should_not_call_pi  # type: ignore[method-assign]
+        dispatcher._ask_model = should_not_call_pi  # type: ignore[method-assign]
         with patch("voice_pc_agent.dispatcher.launch_app", return_value={"launched": "chrome"}) as launch:
             result = await dispatcher.handle("YouTube in chrome")
 
@@ -161,7 +161,7 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
             calls.append({"request": request, **kwargs})
             return "file result"
 
-        dispatcher._ask_pi = fake_ask  # type: ignore[method-assign]
+        dispatcher._ask_model = fake_ask  # type: ignore[method-assign]
         result = await dispatcher.handle("copy the report file to my Downloads folder")
 
         self.assertEqual(result.spoken, "file result")
@@ -178,7 +178,7 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
             calls.append({"request": request, **kwargs})
             return "cloud result"
 
-        dispatcher._ask_pi = fake_ask  # type: ignore[method-assign]
+        dispatcher._ask_model = fake_ask  # type: ignore[method-assign]
         result = await dispatcher.handle("ask Codex to inspect the repository")
 
         self.assertEqual(result.spoken, "cloud result")
@@ -207,7 +207,7 @@ class LocalRoutingTests(unittest.IsolatedAsyncioTestCase):
             async def should_not_call_pi(*args, **kwargs) -> str:
                 raise AssertionError("a stored safe recipe should not start Pi")
 
-            dispatcher._ask_pi = should_not_call_pi  # type: ignore[method-assign]
+            dispatcher._ask_model = should_not_call_pi  # type: ignore[method-assign]
             with patch("voice_pc_agent.dispatcher.launch_app", return_value={"launched": "chrome"}) as launch:
                 result = await dispatcher.handle("Could you launch my browser?")
 

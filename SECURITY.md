@@ -378,13 +378,39 @@ trigger, not every trigger NOVA has.
 Pi connects to the gate as an MCP client (`pi-mcp-extension`, project-scoped
 via `.pi/settings.json`); its own raw `bash`/`write`/`edit` tools are
 deliberately excluded from every invocation that has the gate enabled, since
-those bypass the gate entirely — see `dispatcher.py`'s `_ask_pi()` for the
+those bypass the gate entirely — see `dispatcher.py`'s `_ask_model()` for the
 exact `--tools` allowlist this depends on. Pi applies its own further
 sanitization on top of the gate's names (hyphens to underscores, 64-char
 truncation with a hash suffix past that) — `dispatcher.py`'s
 `_pi_visible_tool_name()` reimplements `pi-mcp-extension`'s real
 `buildToolName()` exactly, so the allowlist always matches what Pi will
 actually call.
+
+Claude (`NAVIGATION_MODEL=claude`, or "ask Claude to ...") runs as the official
+`claude` program, signed in with the owner's plan. NOVA never reads or passes on
+that login. `models.py` starts it with:
+
+- `--tools ""`: none of its own tools, so no shell, files or web access.
+- `--strict-mcp-config` with only the gate, and `--restricted`: the owner's
+  Claude Code settings, hooks, plugins and `CLAUDE.md` files don't apply.
+- `--permission-mode dontAsk`: any tool that isn't listed is refused. The tools
+  only the owner may use are blocked by name, and the gate refuses them too.
+- An empty folder to run in, and a space after every `@` in the text it gets.
+  Claude Code opens a file written as `@name` in a prompt by itself, so a web
+  page mentioning `@.env` could otherwise have got past the gate.
+- API keys, other providers' settings and NOVA's own secrets removed from its
+  environment. Before each request NOVA also runs `claude auth status`, and
+  refuses if Claude Code is signed in with an API key instead of a plan.
+
+A local model (`NAVIGATION_MODEL=ollama`) gets seven screen tools: `Snapshot`,
+`Click`, `Type`, `Scroll`, `Shortcut`, `Wait` and `App`. It never gets
+PowerShell, processes, the registry or file changes. Small models make more
+mistakes and are easier to mislead with text on a web page, so turn
+`SCREEN_CHECK` on before using one.
+
+The request, conversation history and notes go to `pi` and `claude` on standard
+input. On Windows `pi` is a `.CMD` file, so its arguments pass through
+`cmd.exe`, which could treat characters in them as commands.
 
 Before adding an action:
 

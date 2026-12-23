@@ -93,6 +93,8 @@ class Settings:
     enable_local_model: bool
     local_model_provider: str
     local_model: str
+    navigation_model: str
+    claude_model: str
     enable_triggers: bool
     triggers_db_path: Path
     trigger_poll_interval_sec: float
@@ -140,6 +142,13 @@ class Settings:
         memory_min_similarity = float(os.environ.get("MEMORY_MIN_SIMILARITY") or "0.6")
         if not 0 < memory_min_similarity < 1:
             raise ValueError("MEMORY_MIN_SIMILARITY must be between 0 and 1")
+
+        enable_local_model = os.environ.get("ENABLE_LOCAL_MODEL", "false").lower() == "true"
+        navigation_model = (os.environ.get("NAVIGATION_MODEL") or "codex").strip().lower()
+        if navigation_model not in {"codex", "claude", "ollama"}:
+            raise ValueError("NAVIGATION_MODEL must be codex, claude or ollama")
+        if navigation_model == "ollama" and not enable_local_model:
+            raise ValueError("NAVIGATION_MODEL=ollama also needs ENABLE_LOCAL_MODEL=true")
 
         return cls(
             worker_ws_url=worker_ws_url,
@@ -212,9 +221,11 @@ class Settings:
             pi_model=os.environ.get("PI_MODEL", ""),
             # Local Qwen is an opt-in, non-coding assistant provider. Explicit
             # "ask Codex" requests remain on pi_provider/pi_model.
-            enable_local_model=os.environ.get("ENABLE_LOCAL_MODEL", "false").lower() == "true",
+            enable_local_model=enable_local_model,
             local_model_provider=os.environ.get("LOCAL_MODEL_PROVIDER", "ollama"),
             local_model=os.environ.get("LOCAL_MODEL", "qwen3:4b-instruct"),
+            navigation_model=navigation_model,
+            claude_model=os.environ.get("CLAUDE_MODEL", "sonnet").strip(),
             # Phase 3: off by default, same convention as every other
             # capability. Enabling this starts a background poll loop AND
             # accepts webhook_trigger relay messages (see __main__.py) --
