@@ -264,7 +264,8 @@ primary key. Set `ENABLE_COMMAND_RECIPES=false` to disable this optimization.
 `set_config_value` can rewrite Desktop Commander's own blocked-commands and
 allowed-directories lists at runtime — a real, documented policy-engine
 bypass — so it is hard-denied in `gate/middleware.py` unconditionally, not
-just via its tier-table entry.
+just via its tier-table entry. `move_file` and Windows-MCP's `Move` are always
+refused there too, whatever the lists here say.
 
 **Windows-MCP** (20 tools, each a multi-mode dispatcher). These are the
 starting tiers, set by a tool's most dangerous mode. The argument rules above
@@ -443,7 +444,9 @@ Before adding an action:
 3. Keep secrets in Cloudflare secret stores and the PC's `.env`, never in
    source, session logs, or Alexa speech responses. That now includes
    `APPROVAL_TOKEN` and, if self-hosting ntfy instead of using ntfy.sh, its
-   own access credentials.
+   own access credentials. `NTFY_TOPIC` belongs here too: the Approve button in
+   each notification carries `APPROVAL_TOKEN`, so anyone who knows the topic can
+   see requests and approve them.
 4. Review Windows Firewall rules for the Home Mini media server. It must be LAN-only.
 5. Rotate all relay secrets (`PC_TOKEN`, `ALEXA_INGRESS_TOKEN`, `APPROVAL_TOKEN`)
    if a machine, deployment log, or configuration export might have exposed one.

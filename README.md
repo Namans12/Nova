@@ -122,6 +122,9 @@ remain active until this build completes.
 
 ## 4. Run the PC agent
 
+An AI agent on the PC can install and test NOVA for you: see
+[docs/windows-agent-setup.md](docs/windows-agent-setup.md).
+
 ```powershell
 cd pc-agent
 py -3.11 -m venv .venv
@@ -142,9 +145,9 @@ through the policy engine and logged to `AUDIT_DB_PATH` (default
 see the gate section below for the first real ones) need the approval
 transport configured or they're denied outright:
 
-1. Pick a random, hard-to-guess `NTFY_TOPIC` in `.env` — anyone who knows it
-   can *see* your approval prompts (though not decide them, thanks to
-   `APPROVAL_TOKEN`). The free hosted `NTFY_BASE_URL=https://ntfy.sh`
+1. Pick a long, random `NTFY_TOPIC` in `.env` and treat it like a password:
+   anyone who knows it can see your approval prompts and also approve them,
+   because the Approve button carries what it needs, `APPROVAL_TOKEN` included. The free hosted `NTFY_BASE_URL=https://ntfy.sh`
    default needs no setup; point it at a self-hosted `ntfy.exe` instead if
    you'd rather approval prompt text never leaves your own network.
 2. Install the [ntfy Android/iOS app](https://ntfy.sh) (or subscribe to the
@@ -172,7 +175,7 @@ tool. Pi connects to the gate as an MCP client rather than using its own raw
 # Desktop Commander + Windows-MCP (tasks #11/#15)
 npm install -g @wonderwhy-er/desktop-commander
 py -3.14 -m venv pc-agent\windows-mcp-venv
-pc-agent\windows-mcp-venv\Scripts\pip install windows-mcp
+pc-agent\windows-mcp-venv\Scripts\pip install windows-mcp==0.8.5   # the version NOVA was checked with
 
 # cogmem memory (task #5) -- vendored as a git submodule
 git submodule update --init pc-agent/cogmem-llm

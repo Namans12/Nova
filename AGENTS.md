@@ -1,3 +1,7 @@
+# Setting up or testing NOVA on the Windows PC
+
+Follow `docs/windows-agent-setup.md`.
+
 # AWS Guidance
 
 - Prefer the AWS MCP Server for AWS interactions - it provides sandboxed

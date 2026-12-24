@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import websockets
-from fastmcp import FastMCP
+from fastmcp import Client, FastMCP
 
 from .approvals import ApprovalManager
 from .audit import AuditLog
@@ -277,6 +277,35 @@ def make_memory(gate: FastMCP, settings: Settings) -> Memory:
     )
 
 
+async def start_gate(
+    settings: Settings, dispatcher: Dispatcher, *, policy: PolicyEngine, audit: AuditLog, approvals: ApprovalManager,
+    control: RunControl,
+) -> tuple[Client, asyncio.Task]:
+    """The connection to the tools behind the gate, and the gate itself.
+
+    Real device control (task #11), memory (task #5), and web search
+    (task #6). Connecting once here and holding it open for the gate's
+    whole lifetime is the fix for a real, measured bug: passing a raw
+    config dict to create_proxy() (the old code) meant EVERY incoming
+    Pi invocation paid a fresh ~55s cost reconnecting to all six
+    upstreams, since Pi runs --no-session and is a fresh subprocess
+    every time -- confirmed with three back-to-back timed connections
+    against the real running gate, all ~55s, no warm-up benefit. See
+    gate/server.py's _connect_persistent_upstream_client docstring."""
+    upstream_client = await _connect_persistent_upstream_client(searxng_url=settings.searxng_url)
+    gate = build_gate(
+        policy=policy, audit=audit, approvals=approvals, upstream_client=upstream_client,
+        control=control, dry_run=settings.dry_run,
+        screen=make_screen_check(settings.screen_check),
+    )
+    dispatcher.memory = make_memory(gate, settings)
+    task = asyncio.create_task(
+        gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)
+    )
+    logging.info("Gate listening on http://%s:%s/mcp", settings.gate_host, settings.gate_port)
+    return upstream_client, task
+
+
 async def run() -> None:
     settings = Settings.from_environment()
     policy = PolicyEngine()
@@ -325,26 +354,9 @@ async def run() -> None:
     gate_task: asyncio.Task | None = None
     upstream_client = None
     if enable_gate:
-        # Real device control (task #11), memory (task #5), and web search
-        # (task #6). Connecting once here and holding it open for the gate's
-        # whole lifetime is the fix for a real, measured bug: passing a raw
-        # config dict to create_proxy() (the old code) meant EVERY incoming
-        # Pi invocation paid a fresh ~55s cost reconnecting to all six
-        # upstreams, since Pi runs --no-session and is a fresh subprocess
-        # every time -- confirmed with three back-to-back timed connections
-        # against the real running gate, all ~55s, no warm-up benefit. See
-        # gate/server.py's _connect_persistent_upstream_client docstring.
-        upstream_client = await _connect_persistent_upstream_client(searxng_url=settings.searxng_url)
-        gate = build_gate(
-            policy=policy, audit=audit, approvals=approvals, upstream_client=upstream_client,
-            control=control, dry_run=settings.dry_run,
-            screen=make_screen_check(settings.screen_check),
+        upstream_client, gate_task = await start_gate(
+            settings, dispatcher, policy=policy, audit=audit, approvals=approvals, control=control,
         )
-        dispatcher.memory = make_memory(gate, settings)
-        gate_task = asyncio.create_task(
-            gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)
-        )
-        logging.info("Gate listening on http://%s:%s/mcp", settings.gate_host, settings.gate_port)
     elif problem is None:
         logging.info("ENABLE_GATE is not set; real device control (task #11) is off, Codex stays read-only")
 

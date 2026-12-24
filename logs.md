@@ -934,3 +934,15 @@ An independent review then found ten defects, all fixed with a test each. The ma
 - If the internet drops while Antigravity starts, it turns connectors off, including NOVA's gate, and answers that it can't use the screen. Asking again works.
 - About 9 KB of a screen is not much for crowded web pages.
 - Antigravity saves every request and result in the owner's user folder, starts the owner's other connectors each time, and updates itself when used outside NOVA, so a later version may behave differently.
+
+## 2026-12-24 — Windows setup file for an AI agent, and typed requests for testing
+**Author:** Claude (Opus 5.6)
+**Task:** none — asked for by the owner
+**Changed:**
+- `docs/windows-agent-setup.md` (new): what an agent on the PC does to install, check and test NOVA, what only the owner can do, and a report to fill in. `AGENTS.md` and `README.md` point to it. Git ignores the report, `windows-report.md`.
+- `pc-agent/voice_pc_agent/try_command.py` (new): gives NOVA typed requests with the real models and tools. Anything that needs an approval is refused. With no request it checks that every tool behind the gate is there.
+- `pc-agent/voice_pc_agent/__main__.py`: starting the gate moved into `start_gate()`, which both use.
+- `README.md`, `SECURITY.md`, `.env.example`: they said someone who knows the ntfy topic can't approve requests. They can, because the notification carries `APPROVAL_TOKEN`. Windows-MCP's version is now given in the README.
+**Why:** Nothing since the safety work has been run on Windows, and the four checklists needed the owner to do and speak every step.
+**Verified:** Unit tests on a Mac. `try_command` was run there with the notes, time and dry-run requests, but without the Windows programs. The PowerShell commands have not been run.
+**Open issues / follow-ups:** The first real run on Windows. Approvals depend on the topic staying secret; a protected ntfy topic would be stronger.
