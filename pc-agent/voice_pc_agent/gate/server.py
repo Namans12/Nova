@@ -13,6 +13,7 @@ from ..audit import AuditLog
 from ..policy import PolicyEngine
 from ..run_control import RunControl
 from ..screen_check import ScreenCheck
+from ..screen_steps import add_steps_tool
 from .middleware import PolicyGateMiddleware, UpstreamSessionSerializer
 
 _PC_AGENT_ROOT = Path(__file__).resolve().parents[2]
@@ -176,6 +177,7 @@ def build_gate(
     connecting happens once, before this is called.
     """
     proxy = create_proxy(upstream_client, name="nova-gate")
+    add_steps_tool(proxy)
     # Order matters: FastMCP builds its chain with reversed(self.middleware),
     # so the first one registered is the OUTERMOST. Policy (which can park a
     # call for a two-minute approval tap) must sit outside the serializer, or

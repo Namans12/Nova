@@ -195,6 +195,11 @@ NOVA_ACTIONS_TOOLS: tuple[str, ...] = (
     "lock", "launch_app", "open_folder", "list_folder", "get_time", "google_search", "youtube_play",
 )
 
+# The gate's own tool (screen_steps.py): several screen steps in one call. It
+# does nothing by itself. Each step is a windows-mcp call that the gate checks
+# as if the model had made it.
+DO_STEPS = "nova-steps_do"
+
 GATE_UPSTREAM_TOOLS: tuple[str, ...] = (
     tuple(f"{DESKTOP_COMMANDER_PREFIX}{name}" for name in DESKTOP_COMMANDER_TOOLS)
     + tuple(f"{WINDOWS_MCP_PREFIX}{name}" for name in WINDOWS_MCP_TOOLS)
@@ -242,6 +247,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
     | {f"{DUCKDUCKGO_PREFIX}{name}" for name in DUCKDUCKGO_TOOLS}
     | {f"{ECHO_PREFIX}list_devices", f"{NOVA_TRIGGERS_PREFIX}list_triggers"}
     | {f"{NOVA_ACTIONS_PREFIX}{name}" for name in ("get_time", "list_folder")}
+    | {DO_STEPS}  # its steps are checked one by one
 )
 _READ_ONLY_MODES: dict[str, frozenset[str]] = {
     f"{WINDOWS_MCP_PREFIX}Clipboard": frozenset({"get"}),
@@ -513,6 +519,8 @@ _TIER_TABLE: dict[str, Tier] = {
     # matching was replaced by routing every utterance through Codex (which
     # now reaches the equivalent, still-Tier-0 nova-actions_* tools below).
     "codex_read_only": Tier.AUTO,
+
+    DO_STEPS: Tier.AUTO,  # its steps have tiers of their own
 
     # --- Desktop Commander 0.2.47 (verified live, 26/26 tools classified) ---
     # Tier 0: read-only or otherwise inert -- nothing here changes state on

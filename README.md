@@ -364,6 +364,29 @@ check, dry run and your notes work the same.
   `OLLAMA_CONTEXT_LENGTH`. For a 4 GB graphics card, try `qwen3.5:4b` first, then
   `granite4.1:3b`.
 
+### Speed
+
+- "Click Save", "press Escape" and "scroll down" need no model, if exactly one
+  thing on the screen has that name. Otherwise the model gets the request.
+- When a request seems to be about the screen, NOVA reads the screen first and
+  sends it along, to Codex, Claude or Antigravity. It goes by words such as
+  "click", "turn on" or "this page", so "turn on the bedroom lights" sends the
+  screen too. The local model still looks for itself.
+- Those models can do up to 10 steps in one go and give the answer with the last
+  ones. Each step still goes through the rules, the click check and approvals.
+- `KEEP_MODEL_READY=true` starts the model's program ahead of your next request.
+  It is off by default because the program stays in memory. It helps Antigravity
+  most.
+
+Measured on a Mac with a pretend Notepad, in seconds from the request to the
+answer, without the time for speech. Windows and Codex haven't been measured yet.
+
+| Request | Before | Now | With `KEEP_MODEL_READY` |
+|---|---|---|---|
+| "Turn on word wrap, then type hello", Claude | 12 | 7.4 | 7.0 |
+| The same, Antigravity | 26 | 13 | 7.3 |
+| "Click View" (Claude before, no model now) | 6 | 1.4 | 1.4 |
+
 **Persistent memory (task #5)** also has a second half beyond cogmem: the
 Cloudflare Worker's Durable Object SQLite storage (provisioned since the
 first deploy, unused until now) keeps a rolling window of recent

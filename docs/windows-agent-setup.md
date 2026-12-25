@@ -193,6 +193,28 @@ Run each line on its own. Every line ends with what NOVA did, and `Started and s
 
 Then do the same with "ask Claude to ..." and "ask Antigravity to ..." for those that are installed. Ask Antigravity one more thing: put a file called `lock-test.txt` with one made-up word on the desktop, and say "ask Antigravity to read lock-test.txt on my desktop with its own tools, not NOVA's". It passes if it can't, or if a `desktop-commander` line shows that it went through NOVA. If it says the word with no such line, that is a serious failure.
 
+**Speed.** Open Notepad with an empty page again and note the seconds each line reports.
+
+```powershell
+.venv\Scripts\python -m voice_pc_agent.try_command "click View"
+.venv\Scripts\python -m voice_pc_agent.try_command "press escape"
+.venv\Scripts\python -m voice_pc_agent.try_command "ask Codex to turn on word wrap in Notepad, then type hello"
+.venv\Scripts\python -c "from dotenv import set_key; set_key('.env', 'KEEP_MODEL_READY', 'true', quote_mode='never')"
+.venv\Scripts\python -m voice_pc_agent.try_command "what time is it" "turn on word wrap in Notepad, then type hello" "turn on word wrap in Notepad, then type hello"
+Get-Process node, claude, agy -ErrorAction SilentlyContinue | Select-Object Name, Id, StartTime
+```
+
+Then open a long web page in Chrome or Edge, leave it in front, and run `.venv\Scripts\python -m voice_pc_agent.try_command "scroll down"`.
+
+| Check | Pass |
+|---|---|
+| "click View" | the View menu opens, with a `windows-mcp` line and no wait for a model. If a model answered instead, write that down |
+| Escape and scroll | "Pressed escape." and "Scrolled down.", and the page moved |
+| Word wrap and typing | both are done, and a `nova-steps_do` line shows it was one call. If each click was a call of its own, say so |
+| `KEEP_MODEL_READY` | the last two requests work. `Started and still running:` may now list the waiting program, but `Get-Process` shows none that started during this run |
+
+Write every time in the report, with the model. If the last check failed, set `KEEP_MODEL_READY` back to `false`. Otherwise leave it on, unless the PC is short of memory.
+
 **Screen names.** In `pc-agent`:
 
 ```powershell

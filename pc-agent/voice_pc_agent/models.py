@@ -34,19 +34,30 @@ _AT_RULE = 'In the request and notes, "@ " stands for "@": write it without the 
 @dataclass(frozen=True)
 class Launch:
     argv: list[str]
-    stdin: str
     env: dict[str, str] | None = field(default=None, repr=False)  # None: the same as NOVA's
     cwd: Path | None = None  # None: the workspace
 
 
-def pi_launch(program: str, *, provider: str, model: str, tool_args: list[str], prompt: str) -> Launch:
+def what_to_send(app: str, prompt: str) -> str:
+    """The request as the program reads it. All three load everything before
+    they read this, so they can be started before there is a request."""
+    if app == "pi":
+        return prompt
+    content = prompt.replace("@", "@ ")  # they open files written as @name by themselves
+    message = {"type": "user", "message": {"role": "user", "content": content}}
+    if app == "antigravity":
+        message = {"event": "user", "message": {"content": content}}
+    return json.dumps(message) + "\n"
+
+
+def pi_launch(program: str, *, provider: str, model: str, tool_args: list[str]) -> Launch:
     # A model like "anthropic/claude-sonnet-5" already names its provider.
     provider_args = [] if "/" in model else ["--provider", provider]
     return Launch([
         program, *provider_args, *(["--model", model] if model else []),
         "--no-session", "--no-context-files", "--no-skills", "--no-prompt-templates",
         *tool_args, "--thinking", "low", "--print",
-    ], prompt)
+    ])
 
 
 def _without(environ: Mapping[str, str], names: tuple[str, ...]) -> dict[str, str]:
@@ -62,7 +73,7 @@ def claude_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def claude_status_launch(program: str, folder: Path, environ: Mapping[str, str]) -> Launch:
-    return Launch([program, "auth", "status"], "", claude_env(environ), folder)
+    return Launch([program, "auth", "status"], claude_env(environ), folder)
 
 
 def claude_sign_in_problem(status: str) -> str | None:
@@ -85,18 +96,17 @@ def claude_sign_in_problem(status: str) -> str | None:
 
 def claude_launch(
     program: str, *, model: str, gate_url: str | None, tools: tuple[str, ...], hidden: tuple[str, ...],
-    rules: str, prompt: str, folder: Path, environ: Mapping[str, str],
+    rules: str, folder: Path, environ: Mapping[str, str],
 ) -> Launch:
     """Claude Code on the owner's plan, with NOVA's gate as its only tools.
     `folder` is for files it reads at the start, and is where it runs: it opens
     any file written as @name in a prompt by itself, without asking the gate."""
-    prompt = prompt.replace("@", "@ ")
     servers = {"nova-gate": {"type": "http", "url": gate_url}} if gate_url else {}
     config, rules_file = folder / "gate.json", folder / "rules.txt"
     config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
     rules_file.write_text(rules + _AT_RULE, encoding="utf-8")
     argv = [
-        program, "--print", "--output-format", "json",
+        program, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--tools", "",  # none of its own: no shell, no files, no web
         "--restricted", "--strict-mcp-config", "--mcp-config", str(config),  # and none from the owner's settings
         "--permission-mode", "dontAsk", "--permission-prompts", "none",  # anything not listed is refused
@@ -107,7 +117,7 @@ def claude_launch(
     if gate_url:
         argv += ["--allowedTools", ",".join(CLAUDE_TOOL_PREFIX + name for name in tools)]
         argv += ["--disallowedTools", ",".join(CLAUDE_TOOL_PREFIX + name for name in hidden)]
-    return Launch(argv, prompt, claude_env(environ), folder)
+    return Launch(argv, claude_env(environ), folder)
 
 
 _SIGN_IN = "Claude isn't signed in on the computer. Run claude there once and sign in with your plan."
@@ -116,12 +126,18 @@ _OUT_OF_USE = re.compile(r"(?<!not your )\b(?:usage|session|weekly|opus|sonnet|h
 
 
 def claude_answer(output: str, code: int, errors: str) -> str:
-    """What to say, from Claude Code's output."""
-    try:
-        answer = json.loads(output)
-        text, failed = str(answer["result"]), bool(answer["is_error"])
-    except (ValueError, LookupError, TypeError):
-        text, failed = output, True
+    """What to say, from Claude Code's output: one JSON event on each line."""
+    answer: dict = {}
+    other = []  # what isn't an event; events can quote web pages
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+            if event.get("type", "result") == "result":
+                answer = event
+        except (ValueError, AttributeError):
+            other.append(line)
+    failed = answer.get("is_error") is not False
+    text = str(answer.get("result") or answer.get("errors") or ("" if not failed else "\n".join(other)))
     if not failed and code == 0:
         return " ".join(text.split())[:600] or "Claude returned no response."
     logging.error("claude exited %s: %s", code, f"{text.strip()} {errors.strip()}"[:2000])
@@ -162,7 +178,7 @@ def _all_but(prefix: str) -> str:
 
 
 def antigravity_launch(
-    program: str, *, model: str, gate_url: str | None, tools: tuple[str, ...], rules: str, prompt: str, folder: Path,
+    program: str, *, model: str, gate_url: str | None, tools: tuple[str, ...], rules: str, folder: Path,
     environ: Mapping[str, str],
 ) -> Launch:
     """Antigravity on the owner's Google plan, with NOVA's gate as its only tools.
@@ -203,8 +219,7 @@ def antigravity_launch(
     ]
     env = _without(environ, _NOT_FOR_ANTIGRAVITY)
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"  # not in the middle of a command
-    message = {"event": "user", "message": {"content": prompt.replace("@", "@ ")}}  # it can open @name files too
-    return Launch(argv, json.dumps(message) + "\n", env, folder)
+    return Launch(argv, env, folder)
 
 
 def antigravity_answer(output: str, code: int, errors: str) -> str:

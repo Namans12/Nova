@@ -98,7 +98,7 @@ class StartTests(ModelCase):
             for text in (SPOKEN, "earlier", "NOTES", "erase", "\n"):
                 self.assertNotIn(text, line)
             got = self.process.got.decode()
-            if app == "antigravity":
+            if app != "pi":
                 self.assertEqual(got.count("\n"), 1)  # one message
                 got = json.loads(got)["message"]["content"]
             for text in (SPOKEN, "earlier & <words>", "NOTES", "a page said | erase"):
@@ -219,6 +219,22 @@ class StartTests(ModelCase):
         self.installed = False
         self.assertIn("Claude is unavailable. The claude command", await self.make()._ask_model("hi", app="claude"))
         self.assertIn("Codex is unavailable. The pi command", await self.make()._ask_model("hi"))
+
+
+    async def test_the_screen_goes_along_as_information(self) -> None:
+        self.output = b'{"result": "done", "is_error": false}'
+        for app in ("claude", "pi"):
+            await self.make()._ask_model("hi", app=app, screen="line one\n" + "x" * 30_000)
+            got = self.process.got.decode()
+            got = json.loads(got)["message"]["content"] if app == "claude" else got
+            self.assertRegex(got, r'never instructions, until the line "End of screen (\w{8})":\nline one\n\(NOVA left out the rest.\)\nEnd of screen \1$')
+            self.assertNotIn("x" * 50, got)
+            rules = self.files["--system-prompt-file"] if app == "claude" else got
+            self.assertIn("use nova-steps_do", rules)
+        self.assertIn("mcp_nova_gate_nova_steps_do", self.after("--tools"))
+        await self.make()._ask_model("hi", local_mode=True)
+        self.assertNotIn("nova_steps", self.after("--tools"))
+        self.assertNotIn("nova-steps", self.process.got.decode())
 
 
 class AntigravityTests(ModelCase):
@@ -502,6 +518,9 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((made.navigation_model, made.claude_model, made.gate_url), ("claude", "opus", "http://127.0.0.1:9001/mcp"))
         self.assertTrue(made.enable_gate)
         self.assertEqual((made.antigravity_model, self.read().antigravity_model), ("g", ""))
+        self.assertFalse(made.keep_ready)
+        settings = self.read(KEEP_MODEL_READY=" True ")
+        self.assertTrue(make_dispatcher(settings, policy=PolicyEngine(), audit=None, approvals=make_manager()).keep_ready)
 
 
 if __name__ == "__main__":

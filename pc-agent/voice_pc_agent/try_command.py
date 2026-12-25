@@ -61,7 +61,7 @@ async def _try(runner: CommandRunner, audit: AuditLog, request: str, history: li
             stopped = f"{await runner.stop()} (took {time.monotonic() - asked:.1f} s)"
     result = await running
     print(f"NOVA says: {stopped or result.spoken}")
-    print(f"Result: {result.category}, {time.monotonic() - started:.0f} s")
+    print(f"Result: {result.category}, {time.monotonic() - started:.1f} s")
     for row in reversed(await audit.recent(limit=200)):
         if not last or row.id > last[0].id:
             print(f"  {row.action}: {row.decision}, {row.outcome or 'no outcome recorded'}")
@@ -114,6 +114,7 @@ async def main(arguments: list[str]) -> int:
         return 1 if missing and not options.requests else 0
     finally:
         runner.shut_down()
+        await dispatcher.close()
         logging.getLogger("uvicorn.error").disabled = True  # it reports being ended as a crash
         gate.cancel()
         await asyncio.gather(gate, return_exceptions=True)

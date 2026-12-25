@@ -96,6 +96,7 @@ class Settings:
     navigation_model: str
     claude_model: str
     antigravity_model: str
+    keep_model_ready: bool
     enable_triggers: bool
     triggers_db_path: Path
     trigger_poll_interval_sec: float
@@ -228,6 +229,7 @@ class Settings:
             navigation_model=navigation_model,
             claude_model=os.environ.get("CLAUDE_MODEL", "sonnet").strip(),
             antigravity_model=os.environ.get("ANTIGRAVITY_MODEL", "").strip(),
+            keep_model_ready=os.environ.get("KEEP_MODEL_READY", "false").strip().lower() == "true",
             # Phase 3: off by default, same convention as every other
             # capability. Enabling this starts a background poll loop AND
             # accepts webhook_trigger relay messages (see __main__.py) --

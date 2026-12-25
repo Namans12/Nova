@@ -430,7 +430,30 @@ PowerShell, processes, the registry or file changes. Small models make more
 mistakes and are easier to mislead with text on a web page, so turn
 `SCREEN_CHECK` on before using one.
 
-The request, conversation history and notes go to `pi`, `claude` and `agy` on
+`nova-steps_do` lets a model do up to 10 screen steps in one call. It is NOVA's own
+tool and does nothing by itself: every step goes through the gate as a separate
+call, with the same rules, click check, approval, dry run, Stop and audit row as
+if the model had made it. The steps belong to the command that asked for them,
+so they stop with it. It finds controls by their whole name, and stops at the
+first step that fails or could mean several controls. The local model doesn't get it.
+
+Names come from what Windows-MCP reads, and a web page chooses its own names. A
+page made for it could show a false "Save" that points somewhere else on the
+screen. That is also true for a model that clicks by position. `SCREEN_CHECK=on`
+looks at what is really there before each click, so use it for pages you don't trust.
+
+NOVA reads the screen itself before a request that seems to be about it, and sends
+the text to the chosen model, marked as information and not instructions. It goes
+by words such as "click", "turn on" and "this page", so it sometimes sends a screen
+that wasn't needed. The model could already ask for the same text. The local model
+isn't sent it.
+
+With `KEEP_MODEL_READY=true` the model's program is started early, in the same
+way and with the same limits, and waits without a request. It answers one request
+and is then replaced, so requests don't share a conversation. It is ended when
+NOVA stops, and after four hours or at midnight a new one is used.
+
+The request, conversation history, notes and screen go to `pi`, `claude` and `agy` on
 standard input. On Windows `pi` is a `.CMD` file, so its arguments pass through
 `cmd.exe`, which could treat characters in them as commands.
 

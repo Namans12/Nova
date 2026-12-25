@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -22,6 +23,19 @@ class Run:
     result_limit: int | None = None  # the longest tool result that its model can read, in characters
     limit_in_bytes: bool = False  # or in bytes
 
+    calls: int = 0  # gate calls going on now
+    changes: int = 0  # calls made that weren't only reading
+    # The last look at the screen: its text, when, and `changes` before it.
+    seen: tuple[str, float, int] = ("", float("-inf"), 0)
+
+    # What to tell the owner, once the model has said it needs to do nothing more.
+    answer: str = ""
+    answered: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def answer_with(self, text: str) -> None:
+        self.answer = text
+        self.answered.set()
+
     def note_started(self, label: str | None) -> None:
         if label and label not in self.started:
             self.started.append(label)
@@ -35,6 +49,14 @@ asking_itself: ContextVar[bool] = ContextVar("nova_asking_itself", default=False
 # that task: gate calls arrive over HTTP in tasks of their own, so the gate
 # uses RunControl.current instead.
 current_run: ContextVar[Run | None] = ContextVar("nova_current_run", default=None)
+
+
+# The command a gate call arrived under, captured before any wait so a late
+# approval can never be credited to whatever command is running by then.
+calling_run: ContextVar[Run | None] = ContextVar("nova_calling_run", default=None)
+
+# Set while one gate call (nova-steps_do) makes others: the command it belongs to.
+within_run: ContextVar[Run | None] = ContextVar("nova_within_run", default=None)
 
 
 class RunControl:

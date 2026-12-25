@@ -25,6 +25,7 @@ from .policy import PolicyEngine
 from .run_control import RunControl
 from .runner import CommandRunner
 from .screen_check import ScreenCheck
+from .screen_steps import Screen
 from .speaker import MiniSpeaker
 from .triggers import TriggerScheduler, TriggerStore, fire_trigger
 from .wakeword import LocalWakeWordPipeline, resolve_wakeword_model
@@ -70,7 +71,7 @@ def make_dispatcher(settings: Settings, **parts) -> Dispatcher:
         navigation_model=settings.navigation_model, claude_model=settings.claude_model,
         antigravity_model=settings.antigravity_model,
         gate_url=f"http://{settings.gate_host}:{settings.gate_port}/mcp",
-        enable_codex_echo_tools=settings.enable_codex_echo_tools,
+        enable_codex_echo_tools=settings.enable_codex_echo_tools, keep_ready=settings.keep_model_ready,
         **parts,
     )
 
@@ -299,10 +300,12 @@ async def start_gate(
         screen=make_screen_check(settings.screen_check),
     )
     dispatcher.memory = make_memory(gate, settings)
+    dispatcher.screen = Screen(gate)
     task = asyncio.create_task(
         gate.run_async(transport="http", host=settings.gate_host, port=settings.gate_port, show_banner=False)
     )
     logging.info("Gate listening on http://%s:%s/mcp", settings.gate_host, settings.gate_port)
+    dispatcher.get_ready_soon()
     return upstream_client, task
 
 
@@ -443,6 +446,7 @@ async def run() -> None:
                 backoff = min(backoff * 2, 60)
     finally:
         runner.shut_down()
+        await dispatcher.close()
         if stop_hotkey is not None:
             stop_hotkey.stop()
         await messages.cancel()

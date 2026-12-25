@@ -946,3 +946,19 @@ An independent review then found ten defects, all fixed with a test each. The ma
 **Why:** Nothing since the safety work has been run on Windows, and the four checklists needed the owner to do and speak every step.
 **Verified:** Unit tests on a Mac. `try_command` was run there with the notes, time and dry-run requests, but without the Windows programs. The PowerShell commands have not been run.
 **Open issues / follow-ups:** The first real run on Windows. Approvals depend on the topic staying secret; a protected ntfy topic would be stronger.
+
+## 2026-12-25 — Faster screen requests
+**Author:** Claude (Opus 5.6)
+**Task:** none — asked for by the owner
+**Changed:**
+- `screen_steps.py` (new): `nova-steps_do`, several steps found by name in one call, each still a gate call of its own. With `say`, the command ends as soon as the last step has worked. Also "click Save", "press Escape" and "scroll down" without a model.
+- `dispatcher.py`: reads the screen before the model starts and sends it along. `KEEP_MODEL_READY` (off by default) starts the model's program ahead of the next request.
+- `models.py`: Claude Code now gets and gives JSON events, because in plain text it stops waiting for a request after 3 seconds.
+- `gate/middleware.py`, `run_control.py`, `policy.py`: steps belong to the command that asked for them, even if another has started since.
+- `README.md` (Speed, with timings), `SECURITY.md`, `.env.example`, `docs/windows-agent-setup.md`.
+
+**Why:** Most of the time went into asking the model again after every look and click, and into starting its program.
+**Verified:** 354 tests on a Mac. The real Claude and Antigravity on the owner's plans, behind the real gate with a pretend Notepad. Both programs wait without using the processor and end when NOVA does. An independent review found no way around the rules, approvals or Stop, but 14 other defects. Twelve are fixed with tests: the worst could click the wrong one of several "Remove" buttons after the list had moved, or the corner of the screen for a field that was out of view. The other two are described in SECURITY.md: a page can lie about its names, and the screen is sometimes sent when it wasn't needed. The fixes have not been reviewed again.
+**Open issues / follow-ups:**
+- **Nothing here has run on Windows**, and Codex has not been timed.
+- Windows-MCP waits about half a second after each click, and reading the screen takes time too. That is most of what is left besides the model.

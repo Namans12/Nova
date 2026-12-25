@@ -15,12 +15,12 @@ from tests.test_gate_control import GateHarness  # noqa: E402
 from voice_pc_agent.audit import AuditLog  # noqa: E402
 from voice_pc_agent.command_recipes import CommandRecipeStore  # noqa: E402
 from voice_pc_agent.dispatcher import Dispatcher  # noqa: E402
-from voice_pc_agent.policy import GATE_UPSTREAM_TOOLS, READ_ONLY_TOOLS, PolicyEngine, is_read_only  # noqa: E402
+from voice_pc_agent.policy import DO_STEPS, GATE_UPSTREAM_TOOLS, READ_ONLY_TOOLS, PolicyEngine, is_read_only  # noqa: E402
 
 
 class ReadOnlyTests(unittest.TestCase):
     def test_read_only_list_names_real_tools(self) -> None:
-        self.assertEqual(READ_ONLY_TOOLS - set(GATE_UPSTREAM_TOOLS), set())
+        self.assertEqual(READ_ONLY_TOOLS - set(GATE_UPSTREAM_TOOLS), {DO_STEPS})
 
     def test_classification(self) -> None:
         for action, arguments in (

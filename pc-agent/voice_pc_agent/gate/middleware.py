@@ -14,6 +14,7 @@ from ..approvals import ApprovalManager
 from ..audit import AuditLog
 from ..config import TOOL_CALL_LIMIT_SEC
 from ..policy import (
+    DO_STEPS,
     OWNER_ONLY_TOOLS,
     WINDOWS_MCP_PREFIX,
     Decision,
@@ -24,7 +25,7 @@ from ..policy import (
     narrowed_arguments,
     started_label,
 )
-from ..run_control import Run, RunControl, asking_itself
+from ..run_control import Run, RunControl, asking_itself, calling_run, within_run
 from ..screen_check import Check, Finding, ScreenCheck
 from ..steps import describe
 
@@ -114,6 +115,11 @@ def _shorten(result: ToolResult, limit: int | None, in_bytes: bool = False) -> T
     return ToolResult(content=content, structured_content=structured, meta=result.meta, is_error=result.is_error)
 
 
+def _for_model(result: ToolResult, run: Run) -> ToolResult:
+    """NOVA itself, looking for a control, needs the whole result."""
+    return result if within_run.get() is not None else _shorten(result, run.result_limit, run.limit_in_bytes)
+
+
 class _CommandEnded(Exception):
     """The command a call belonged to ended or was stopped before the call
     could run."""
@@ -147,10 +153,6 @@ class _Place:
 
 
 _place: ContextVar[_Place | None] = ContextVar("nova_gate_place", default=None)
-
-# The command each gate call arrived under, captured before any wait so a late
-# approval can never be credited to whatever command is running by then.
-_calling_run: ContextVar[Run | None] = ContextVar("nova_gate_calling_run", default=None)
 
 
 class UpstreamSessionSerializer(Middleware):
@@ -195,6 +197,8 @@ class UpstreamSessionSerializer(Middleware):
         # GATE_UPSTREAM_TOOLS comment. The prefix is exactly the dict key
         # from _build_upstream_servers, and those keys use "-", never "_",
         # so splitting on the first "_" recovers the upstream name.
+        if context.message.name == DO_STEPS:
+            return await call_next(context)  # each of its steps comes through here as a call of its own
         upstream = context.message.name.split("_", 1)[0]
         lock = self._locks.setdefault(upstream, asyncio.Lock())
         if lock.locked():
@@ -210,7 +214,7 @@ class UpstreamSessionSerializer(Middleware):
                     # The next call wakes only after this one is waiting for `lock`.
                     place.give_up()
                 async with lock:
-                    run = _calling_run.get()
+                    run = calling_run.get()
                     if not self._control.allows(run):
                         raise _CommandEnded
                     last_look = _last_look.get()
@@ -254,10 +258,25 @@ class PolicyGateMiddleware(Middleware):
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        run = self._control.current
-        _calling_run.set(run)
+        outer = within_run.get()
+        run = outer if outer is not None else self._control.current
+        calling_run.set(run)
         _last_look.set(None)
         _place.set(None)
+        if run is None:
+            return await self._in_turn(context, call_next, run)
+        run.calls += 1
+        try:
+            return await self._in_turn(context, call_next, run)
+        finally:
+            run.calls -= 1
+
+    async def _in_turn(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+        run: Run | None,
+    ) -> ToolResult:
         looks = self._screen is not None and self._screen.mode != "off"
         if not looks or not context.message.name.startswith(WINDOWS_MCP_PREFIX):
             return await self._handle(context, call_next, run)
@@ -363,6 +382,9 @@ class PolicyGateMiddleware(Middleware):
             update={"arguments": narrowed_arguments(tool_name, arguments)},
         ))
 
+        if result.decision is not Decision.DENY and not is_read_only(tool_name, arguments):
+            run.changes += 1
+
         if result.decision is Decision.ALLOW:
             try:
                 tool_result = await call_next(context)
@@ -376,7 +398,7 @@ class PolicyGateMiddleware(Middleware):
                 raise
             await self._audit.resolve(row_id, "failed" if getattr(tool_result, "is_error", False) else "completed")
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return _shorten(tool_result, run.result_limit, run.limit_in_bytes)
+            return _for_model(tool_result, run)
 
         if result.decision is Decision.DENY:
             await self._audit.resolve(row_id, "denied")
@@ -402,7 +424,7 @@ class PolicyGateMiddleware(Middleware):
         try:
             tool_result = await call_next(context)
             _note_step(run, tool_name, arguments, controls, tool_result)
-            return _shorten(tool_result, run.result_limit, run.limit_in_bytes)
+            return _for_model(tool_result, run)
         except _CommandEnded:
             await self._audit.resolve(row_id, "approved_but_not_run")
             return _deny_result("The command this belongs to has ended. Stop here.")
